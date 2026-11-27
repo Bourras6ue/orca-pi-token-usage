@@ -1,0 +1,110 @@
+# Pi Token Usage · Orca Sidebar Plugin
+
+**[中文](./README.md)** · **English**
+
+View [Pi Coding Agent](https://github.com/badlogic/pi-mono) token usage and cost breakdowns right inside [Orca](https://github.com/stablyai/orca)'s right sidebar. The panel automatically follows your focused workspace across your local machine and paired remote Orca servers—no SSH setup required.
+
+## Screenshots
+
+| Auto-Follow Overview | Multi-Session Switcher |
+| :---: | :---: |
+| <img src="./docs/images/overview.png" alt="Auto-follow overview" width="320" /> | <img src="./docs/images/multiple.png" alt="Multi-session switcher" width="320" /> |
+
+| Turn Transcript Expansion | Exact Mode, Model Breakdown & Per-Request Details |
+| :---: | :---: |
+| <img src="./docs/images/transcript.png" alt="Turn transcript expansion" width="320" /> | <img src="./docs/images/expanded.png" alt="Exact mode, model breakdown and per-request details" width="320" /> |
+
+## What You Get
+
+- **Workspace-Level Auto-Follow (Local + Paired Remote)**
+  - **Single Pi session**: Automatically follows the active Pi session in the focused workspace (both native chat and terminal modes) without a manual picker.
+  - **Multiple Pi sessions**: Lists active sessions at the top with **first user prompt (title)** + **latest user prompt (subtitle)** (single-turn sessions omit duplicate subtitles), alongside status, turn count, and relative activity time.
+  - **No Pi session**: Clears previous session numbers immediately so stale data never leaks across workspaces.
+  - **Event-driven + 10 s visibility polling**: Refreshes automatically on workspace switch or local agent status change (100 ms debounce), and polls quietly every 10 seconds while the panel is visible. If the session snapshot hasn't changed, your expanded transcript and request cards stay open.
+- **Session Totals & Active Model Breakdown**
+  - **Hero summary card**: Displays compact and exact token totals side by side with a one-click **Exact** toggle. Input, output, cache read, and cache write are laid out in a 2×2 semantic grid that distinguishes real `0` from unreported `—`.
+  - **Active models**: Aggregates usage by `provider/model` on the active branch, sorted by total tokens descending, matching the session total directly for easy reconciliation.
+- **Per-Turn Totals, Per-Request Details & Structured Transcripts**
+  - Each turn sums all model requests made before and after tool calls so you can see what a full question actually cost.
+  - Clicking **Expand original** on a turn always preserves the **user prompt** and **final assistant reply**, condensing intermediate thinking and tool calls/results into compact one-line steps (e.g., `Read ...`, `Edited ...`, `Ran ...`) so long tool chains never push out the final answer.
+  - Clicking **Expand requests** reveals every individual model request (duration, model, stop reason, token breakdown), and lets you inspect full tool arguments and raw outputs on demand.
+
+## Requirements
+
+- **Orca Desktop**: `>= 1.4.261` (verified on `1.4.277`)
+- **Pi Coding Agent**: Standard JSONL session logs (default `~/.pi/agent/sessions`)
+
+## Installation & Setup
+
+### Local Usage
+
+Clone the repository and load it as a development folder (recommended, as this also allows other paired machines to query this host):
+
+```sh
+git clone https://github.com/Bourras6ue/orca-pi-token-usage.git
+orca plugin dev load ./orca-pi-token-usage --json
+```
+
+If you only need local viewing and never need other paired devices to query this machine, you can also install it directly:
+
+```sh
+orca plugin install https://github.com/Bourras6ue/orca-pi-token-usage
+```
+
+On first load, Orca will display the requested permissions for your approval. Approve it in **Settings → Plugins** or re-run with `--approve <fingerprint>`. Then open **Pi Token 用量** from the right activity bar.
+
+### Paired Remote Workspaces (Native Orca Channel, No SSH)
+
+If you use Orca pairing across multiple machines (macOS, Windows, or Linux), load this plugin with `dev load` on each remote host you want to inspect. Switching to that host's workspace in your desktop Orca will automatically route queries over Orca's encrypted pairing channel—no SSH configuration or extra ports needed:
+
+- **macOS / Linux**:
+  ```sh
+  orca plugin dev load /path/to/orca-pi-token-usage --json
+  ```
+- **Windows (run in local PowerShell on the Windows machine)**:
+  ```powershell
+  orca plugin dev load "C:\Users\<you>\Projects\orca-pi-token-usage" --json
+  ```
+
+> **Headless Linux servers**: Orca's lightweight Node-only headless runtime (`orcad`) does not include the plugin host service. To enable this plugin on a headless Linux server, run the full Linux Orca build with `xvfb-run` and `ORCA_SERVE_RUNTIME=electron`, then run `dev load`.
+
+## Settings
+
+Configure optional settings under **Settings → Plugins → Pi Token 用量**:
+
+| Setting | Purpose | Default |
+|---|---|---|
+| `localSessionsDir` | Absolute path to your Pi JSONL session directory (matches standard Pi filenames only) | Empty (Pi's default directory) |
+| `orcaCliPath` | Path to the `orca` CLI executable used for cross-host queries | Empty (auto-derived from the running Orca app bundle) |
+
+## Permissions & Data Boundaries
+
+- **`trusted-worker`**: Runs a separate Node process under your OS user account to read configured Pi session logs (read-only) and invoke the local `orca` CLI when focused on a paired remote workspace. No external network requests, no model calls, and no writes to Pi logs.
+- **`settings:own`, `workspace:read`, `agent:read`**: Reads plugin settings, focused workspace context, and active Pi session metadata.
+- **On-demand transcripts**: Collapsed lists transfer only counts, metadata, and short plain-text previews. Full recorded blocks are loaded only when you click expand, bound to the current log snapshot. Approving `dev load` on a remote host grants your paired devices read access to usage and on-demand transcripts for known `sessionId`s in that host's Pi session directory.
+
+## Counting Rules & Known Limits
+
+- **Active branch only**: Follows the JSONL `parentId` chain from the latest persisted leaf, excluding abandoned branches and nested tool-internal model usage.
+- **Totals & missing metrics**: Prefers Pi's recorded `totalTokens`; falls back to summing the four token fields only when all four are present. Missing `cost` alone never triggers an incomplete warning or hides model token shares.
+- **Snapshot consistency**: Pagination, request expansion, and transcript loading are bound to a single log snapshot; if new entries are appended or the branch changes, the panel prompts you to refresh.
+- **Multiple tabs in one workspace**: Orca 1.4.277's plugin API does not expose which chat tab is active within a single workspace, so multi-session workspaces display a quick switcher instead of guessing.
+
+## Development & Verification
+
+No build step is required—Orca loads the TypeScript and TSX source directly:
+
+```sh
+orca plugin test . --json
+orca plugin check . --json
+orca plugin validate . --json
+orca plugin inspect . --json
+```
+
+## Contributing
+
+Forks, customizations, and derivative work are welcome. Feel free to open an [Issue](https://github.com/Bourras6ue/orca-pi-token-usage/issues) for bugs or feature ideas, or submit a [Pull Request](https://github.com/Bourras6ue/orca-pi-token-usage/pulls).
+
+## License
+
+[MIT](./LICENSE)

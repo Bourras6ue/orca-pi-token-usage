@@ -1,6 +1,18 @@
 # Pi Token 用量 · Orca 右侧栏插件
 
+**中文** · **[English](./README.en.md)**
+
 在 [Orca](https://github.com/stablyai/orca) 右侧栏中直接查看 [Pi Coding Agent](https://github.com/badlogic/pi-mono) 的 Token 与费用明细。它会跟着你当前打开的工作区自动切换，支持本机和已配对的远端服务器，不需要额外配置 SSH。
+
+## 运行效果
+
+| 单会话自动跟随总览 | 多会话双行切换 |
+| :---: | :---: |
+| <img src="./docs/images/overview.png" alt="单会话自动跟随总览" width="320" /> | <img src="./docs/images/multiple.png" alt="多会话双行切换" width="320" /> |
+
+| 整轮展开原文 | 精确模式、模型展开与逐请求明细 |
+| :---: | :---: |
+| <img src="./docs/images/transcript.png" alt="整轮展开原文" width="320" /> | <img src="./docs/images/expanded.png" alt="精确模式、模型展开与逐请求明细" width="320" /> |
 
 ## 这个插件能看什么
 
