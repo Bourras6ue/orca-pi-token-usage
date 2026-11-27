@@ -18,7 +18,7 @@ View [Pi Coding Agent](https://github.com/badlogic/pi-mono) token usage and cost
 
 - **Workspace-Level Auto-Follow (Local + Paired Remote)**
   - **Single Pi session**: Automatically follows the active Pi session in the focused workspace (both native chat and terminal modes) without a manual picker.
-  - **Multiple Pi sessions**: Uses the manually set Orca chat tab name when available, then the Pi session name or a prompt preview. The latest prompt appears as a subtitle unless it would duplicate the title or the session has only one turn. The list also shows status, turn count, and relative activity time.
+  - **Multiple Pi sessions**: Uses the Orca chat tab name when available, preferring one you set by hand over the generated one, then the Pi session name or a prompt preview. The latest prompt appears as a subtitle unless it would duplicate the title or the session has only one turn. The list also shows status, turn count, and relative activity time.
   - **No Pi session**: Clears previous session numbers immediately so stale data never leaks across workspaces.
   - **Event-driven + 10 s visibility polling**: Refreshes automatically on workspace switch or local agent status change (100 ms debounce), and polls quietly every 10 seconds while the panel is visible. If the session snapshot hasn't changed, your expanded transcript and request cards stay open.
 - **Session Totals & Active Model Breakdown**
@@ -81,7 +81,7 @@ Configure optional settings under **Settings → Plugins → Pi Token 用量**:
 
 ## Permissions & Data Boundaries
 
-- **`trusted-worker`**: Runs a separate Node process under your OS user account to read configured Pi session logs and invoke the local `orca` CLI for paired remote workspaces. Orca 1.4.279's plugin API does not return native chat tab names, so the plugin also queries the local Orca database for manually set names of matched Pi chats in the current workspace. If the database is unavailable, it uses the Pi log title. No external network requests, model calls, or writes to logs or the database.
+- **`trusted-worker`**: Runs a separate Node process under your OS user account to read configured Pi session logs and invoke the local `orca` CLI for paired remote workspaces. Orca 1.4.279's plugin API does not return native chat tab names, so the plugin also queries the local Orca database for the names of matched Pi chats in the current workspace, preferring a hand-set name over the generated one and ignoring tabs whose names disagree. If the database is unavailable, it uses the Pi log title. No external network requests, model calls, or writes to logs or the database.
 - **`settings:own`, `workspace:read`, `agent:read`**: Reads plugin settings, focused workspace context, and active Pi session metadata.
 - **On-demand transcripts**: Collapsed lists transfer only counts, metadata, and short plain-text previews. Full recorded blocks are loaded only when you click expand, bound to the current log snapshot. Approving `dev load` on a remote host grants your paired devices read access to usage and on-demand transcripts for known `sessionId`s in that host's Pi session directory.
 

@@ -70,11 +70,13 @@ test('matches native paths and terminal UUIDs, preferring persisted session meta
   })
 })
 
-test('prefers only matched manual Orca chat names, with the latest prompt as subtitle', async () => {
+test('prefers manual Orca chat names, then generated ones, with the latest prompt as subtitle', async () => {
   const largeId = '28e68f80-17a7-4e10-8add-e528a4720c84'
   const fallbackId = '29e68f80-17a7-4e10-8add-e528a4720c84'
   const terminalId = '30e68f80-17a7-4e10-8add-e528a4720c84'
   const conflictId = '31e68f80-17a7-4e10-8add-e528a4720c84'
+  const generatedId = '32e68f80-17a7-4e10-8add-e528a4720c84'
+  const namedOverGeneratedId = '33e68f80-17a7-4e10-8add-e528a4720c84'
   const largeFile = sessionFilename(largeId)
   const [header, , ...messages] = fixtureSession.replace(fixtureSessionId, largeId).split('\n')
   const largeSession = [header, JSON.stringify({ type: 'custom', id: 'name', parentId: null, data: 'x'.repeat(270 * 1024) }),
@@ -85,6 +87,8 @@ test('prefers only matched manual Orca chat names, with the latest prompt as sub
     [sessionFilename(fallbackId)]: fixtureSession.replace(fixtureSessionId, fallbackId),
     [sessionFilename(terminalId)]: fixtureSession.replace(fixtureSessionId, terminalId),
     [sessionFilename(conflictId)]: fixtureSession.replace(fixtureSessionId, conflictId),
+    [sessionFilename(generatedId)]: fixtureSession.replace(fixtureSessionId, generatedId),
+    [sessionFilename(namedOverGeneratedId)]: fixtureSession.replace(fixtureSessionId, namedOverGeneratedId),
   }, async (dir) => {
     const { workspaceId } = context
     const record = (nativeId: string, title: string) => ({ nativeId, title, workspaceId })
@@ -93,15 +97,19 @@ test('prefers only matched manual Orca chat names, with the latest prompt as sub
       record(`C:\\pi\\${largeFile}`, 'Long chat tab'),
       record(terminalId, 'Do not apply to a terminal'),
       { ...record(fallbackId, 'Automatic title'), source: 'generated' },
+      { ...record(generatedId, 'Generated one'), source: 'generated' },
+      { ...record(generatedId, 'Generated two'), source: 'generated' },
+      record(namedOverGeneratedId, 'Hand named'),
+      { ...record(namedOverGeneratedId, 'Generated later'), source: 'generated' },
       { ...record(fallbackId, 'Other workspace'), workspaceId: 'folder:other' },
       { ...record(fallbackId, 'Closed chat'), open: false },
-      { ...record('32e68f80-17a7-4e10-8add-e528a4720c84', 'Previous handle'), previousIds: [fallbackId] },
+      { ...record('34e68f80-17a7-4e10-8add-e528a4720c84', 'Previous handle'), previousIds: [fallbackId] },
       record(conflictId, 'First tab with shared session'), record(conflictId, 'Second tab with shared session'),
     ], async () => {
       const host = mockHost({ capabilities, settings: { localSessionsDir: dir }, results: {
         'workspace.readContext': context,
         'agents.list': { agents: [
-          ...[fixtureSessionId, largeId, fallbackId, conflictId].map((sessionId) => ({ ...agent, sessionId })),
+          ...[fixtureSessionId, largeId, fallbackId, conflictId, generatedId, namedOverGeneratedId].map((sessionId) => ({ ...agent, sessionId })),
           { ...agent, sessionId: terminalId, terminalId: 'terminal-pane' },
         ] },
       } })
@@ -109,9 +117,31 @@ test('prefers only matched manual Orca chat names, with the latest prompt as sub
       try {
         const { activeSessions } = await worker.request('piTokens.focus')
         assert.deepEqual(activeSessions.map(({ title, lastPrompt }) => [title, lastPrompt]), [
-          ['Single-turn tab', null], ['Long chat tab', 'Latest question'],
-          ['Synthetic session', null], ['Synthetic session', null], ['Synthetic session', null],
+          ['Single-turn tab', null], ['Long chat tab', 'Latest question'], ['Automatic title', null],
+          ['Synthetic session', null], ['Synthetic session', null], ['Hand named', null], ['Synthetic session', null],
         ])
+      } finally {
+        await worker.deactivate()
+      }
+    })
+  })
+})
+
+test('resolves an identity workspace id to the recorded <projectId>::<path> form', async () => {
+  await withFixture({ [sessionFilename(fixtureSessionId)]: fixtureSession }, async (dir) => {
+    const recorded = 'repo-1::/fixture/project'
+    await withOrcaChatRecords(dir, [{ nativeId: `\\pi\\${sessionFilename(fixtureSessionId)}`, title: 'Named on a worktree', workspaceId: recorded }], async () => {
+      const workspaceId = 'identity:wt2:local:fixture-instance'
+      const host = mockHost({ capabilities, settings: { localSessionsDir: dir }, results: {
+        'workspace.readContext': { workspaceId, branch: 'main', displayName: 'main', terminals: [] },
+        'workspace.list': { workspaces: [{ id: workspaceId, kind: 'worktree', name: 'main', projectId: 'repo-1', path: '/fixture/project', branch: 'main', hostId: 'local' }], truncated: false },
+        'agents.list': { agents: [{ ...agent, sessionId: fixtureSessionId }] },
+      } })
+      const worker = await mountWorker(main, { host })
+      try {
+        const { activeSessions } = await worker.request('piTokens.focus')
+        assert.deepEqual(activeSessions.map(({ title }) => title), ['Named on a worktree'])
+        assert.deepEqual(host.callsOf('workspace.list'), [undefined])
       } finally {
         await worker.deactivate()
       }

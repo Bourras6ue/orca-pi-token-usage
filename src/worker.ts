@@ -23,6 +23,25 @@ function listAgents(orca: OrcaWorkerApi, workspaceId: string | null, signal: Abo
   return orca.host.call('agents.list', workspaceId ? { workspaceId } : undefined, { signal })
 }
 
+// Orca 1.4.279 names a Git worktree by identity while its session records keep the
+// older <projectId>::<path> form, so a title lookup needs both spellings.
+async function workspaceScopes(orca: OrcaWorkerApi, workspaceId: string | null, signal: AbortSignal): Promise<string[]> {
+  if (!workspaceId) return []
+  const scopes = [workspaceId]
+  let row: { id: string; projectId?: string | null; path?: string } | undefined
+  try {
+    const { workspaces } = await orca.host.call('workspace.list', undefined, { signal })
+    row = workspaces.find((workspace) => workspace.id === workspaceId)
+  } catch (error) {
+    signal.throwIfAborted()
+    // A host without workspace.list, or a failed listing, keeps the id it already gave us.
+    void error
+  }
+  const recorded = row?.projectId && row.path ? `${row.projectId}::${row.path}` : null
+  if (recorded && recorded !== workspaceId) scopes.push(recorded)
+  return scopes
+}
+
 async function matchAgents(orca: OrcaWorkerApi, { agents }: Awaited<ReturnType<typeof listAgents>>,
   workspaceId: string | null, workspaceName: string | null, signal: AbortSignal): Promise<FocusState> {
   const nativeIds = new Set<string>()
@@ -36,7 +55,7 @@ async function matchAgents(orca: OrcaWorkerApi, { agents }: Awaited<ReturnType<t
 
   const sessionsDir = setting(await orca.settings.get('localSessionsDir'))
   signal.throwIfAborted()
-  const sessionTitles = readOrcaChatTitles(workspaceId, nativeIds)
+  const sessionTitles = readOrcaChatTitles(await workspaceScopes(orca, workspaceId, signal), nativeIds)
   const sessionIds = new Set(candidates.map(({ sessionId }) => sessionId))
   const { sessions } = await runUsage({ action: 'sessions', sessionsDir }, { signal, sessionIds, sessionTitles })
   const available = new Map(sessions.map((session) => [session.id, session]))
