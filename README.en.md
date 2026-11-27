@@ -31,7 +31,7 @@ View [Pi Coding Agent](https://github.com/badlogic/pi-mono) token usage and cost
 
 ## Requirements
 
-- **Orca Desktop**: `>= 1.4.261` (verified on `1.4.277`)
+- **Orca Desktop**: `>= 1.4.261` (verified on `1.4.279`)
 - **Pi Coding Agent**: Standard JSONL session logs (default `~/.pi/agent/sessions`)
 
 ## Installation & Setup
@@ -52,6 +52,8 @@ orca plugin install https://github.com/Bourras6ue/orca-pi-token-usage
 ```
 
 On first load, Orca will display the requested permissions for your approval. Approve it in **Settings → Plugins** or re-run with `--approve <fingerprint>`. Then open **Pi Token 用量** from the right activity bar.
+
+`install` pins the newest version tag, so installed copies do not follow new releases automatically. To upgrade, run `orca plugin update local.pi-token-usage` on each machine that has it installed (or `orca plugin update --all` for every plugin). A `dev load` folder reloads by itself after `git pull`.
 
 ### Paired Remote Workspaces (Native Orca Channel, No SSH)
 

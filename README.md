@@ -26,7 +26,7 @@
 
 ## 环境要求
 
-- **Orca 桌面端**：`>= 1.4.261`（已在 `1.4.277` 验证）
+- **Orca 桌面端**：`>= 1.4.261`（已在 `1.4.279` 验证）
 - **Pi Coding Agent**：使用默认或自定义目录的标准 JSONL 会话日志
 
 ## 安装与使用
@@ -47,6 +47,8 @@ orca plugin install https://github.com/Bourras6ue/orca-pi-token-usage
 ```
 
 首次加载时 Orca 会列出所需权限并要求确认，在 **设置 → 插件** 中点批准，或按提示加上 `--approve <fingerprint>` 即可。启用后在右侧活动栏点击柱状图图标打开 **Pi Token 用量**。
+
+用 `install` 安装时会固定在最新的版本标签上，之后发布新版本不会自动跟随。需要升级时在每台已安装的机器上执行 `orca plugin update local.pi-token-usage`（或用 `orca plugin update --all` 处理全部插件）；`dev load` 的目录 `git pull` 后 Orca 会自动重新加载。
 
 ### 跨设备查看（已配对的远端工作区）
 

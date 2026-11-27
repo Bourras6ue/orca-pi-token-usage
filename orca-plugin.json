@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pi-token-usage",
   "name": "Pi Token 用量",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "跟随当前 Orca 工作区（支持本机与已配对远端服务器）展示 Pi 会话总用量、活跃模型汇总、每轮与逐请求明细及折叠原文。",
   "author": {
     "name": "Bourras6ue",
