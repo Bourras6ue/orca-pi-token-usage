@@ -450,7 +450,7 @@ async function loadRequests(mine: Run, entry: HeldReport, turn: Turn): Promise<v
 }
 
 async function loadContent(mine: Run, entry: HeldReport, turnId: string, requestId: string | null): Promise<void> {
-  if (visibleHeld() !== entry || read(stale)) return
+  if (visibleHeld() !== entry || read(stale) || read(refreshing)) return
   clearContent()
   const controller = new AbortController()
   contentController = controller
@@ -816,7 +816,7 @@ function contentMatches(target: ContentTarget | null, entry: HeldReport, turnId:
 function contentButton(entry: HeldReport, turnId: string, requestId: string | null) {
   const open = contentMatches(read(contentTarget), entry, turnId, requestId)
   return (
-    <Button key={`content:${requestId === null ? 'turn' : 'request'}`} size="xs" variant="ghost" disabled={read(refreshing)} onPress={() => {
+    <Button key={`content:${requestId === null ? 'turn' : 'request'}`} size="xs" variant="ghost" onPress={() => {
       if (visibleHeld() !== entry) return
       if (contentMatches(read(contentTarget), entry, turnId, requestId)) clearContent()
       else void loadContent(current(), entry, turnId, requestId)
@@ -837,7 +837,7 @@ function contentSection(entry: HeldReport, turnId: string, requestId: string | n
     <Callout tone="danger" icon="error" title="原文读取失败">
       <Stack gap="xs">
         <Text size="xs">{view.message}</Text>
-        <Button size="xs" variant="outline" disabled={read(refreshing)} onPress={() => void loadContent(current(), entry, turnId, requestId)}>重试原文</Button>
+        <Button size="xs" variant="outline" onPress={() => void loadContent(current(), entry, turnId, requestId)}>重试原文</Button>
       </Stack>
     </Callout>
   )
@@ -937,11 +937,10 @@ function requestPager(entry: HeldReport, turn: Turn, pager: Pager<UsageRequest>)
   const canPrev = pager.index > 0
   const canNext = pager.index + 1 < pager.pages.length || pager.hasMore
   if ((!canPrev && !canNext) || pager.pages.length === 0) return null
-  const busy = pager.loading || read(refreshing)
   return (
     <Row gap="xs" align="center" wrap>
       {canPrev ? (
-        <Button size="xs" variant="ghost" disabled={busy} onPress={() => moveRequestPage(entry, turn, -1)}>
+        <Button size="xs" variant="ghost" disabled={pager.loading} onPress={() => moveRequestPage(entry, turn, -1)}>
           上一页请求
         </Button>
       ) : null}
@@ -949,7 +948,7 @@ function requestPager(entry: HeldReport, turn: Turn, pager: Pager<UsageRequest>)
         {pager.loading ? '加载更多请求…' : '请求第 ' + (pager.index + 1) + ' 页'}
       </Text>
       {canNext ? (
-        <Button size="xs" variant="ghost" disabled={busy} onPress={() => moveRequestPage(entry, turn, 1)}>
+        <Button size="xs" variant="ghost" disabled={pager.loading} onPress={() => moveRequestPage(entry, turn, 1)}>
           下一页请求
         </Button>
       ) : null}
@@ -979,7 +978,7 @@ function turnBody(entry: HeldReport, turn: Turn) {
             <Button
               size="xs"
               variant="outline"
-              disabled={pager.loading || read(refreshing)}
+              disabled={pager.loading}
               onPress={() => void loadRequests(current(), entry, turn)}
             >
               重试请求
@@ -995,7 +994,6 @@ function turnBody(entry: HeldReport, turn: Turn) {
 
 function tools(locked: boolean) {
   const exact = read(exactNumbers)
-  const busy = locked || read(refreshing)
   return (
     <Row gap="xs" align="center">
       <Button
@@ -1007,16 +1005,17 @@ function tools(locked: boolean) {
       >
         精确
       </Button>
-      <IconButton
-        icon="refresh"
-        label="刷新用量"
-        tooltip="重新探测当前工作区并刷新用量"
-        size="xs"
-        variant="ghost"
-        disabled={busy}
-        onPress={onRefresh}
-      />
-      {read(refreshing) ? <Spinner label="刷新中" labelHidden /> : null}
+      {read(refreshing) ? <Spinner label="刷新中" labelHidden /> : (
+        <IconButton
+          icon="refresh"
+          label="刷新用量"
+          tooltip="重新探测当前工作区并刷新用量"
+          size="xs"
+          variant="ghost"
+          disabled={locked || !visibleHeld()}
+          onPress={onRefresh}
+        />
+      )}
     </Row>
   )
 }
@@ -1160,7 +1159,6 @@ function preview(label: string, tone: Tone, text: string | null) {
 }
 
 function turnCard(entry: HeldReport, turn: Turn, exact: boolean, open: boolean) {
-  const disabled = read(refreshing)
   const title = turnHeading(turn, exact)
   return (
     <Box key={turn.id} padding="xs" radius="sm" background="card" border>
@@ -1173,7 +1171,7 @@ function turnCard(entry: HeldReport, turn: Turn, exact: boolean, open: boolean) 
           <Row justify="between" gap="xs" wrap>
             {turn.hasContent ? contentButton(entry, turn.id, null) : null}
             {turn.requestCount > 0 ? (
-              <Button key={`requests:${turn.id}`} size="xs" variant="ghost" disabled={disabled} tooltip={title} onPress={() => onTurn(entry, turn)}>
+              <Button key={`requests:${turn.id}`} size="xs" variant="ghost" tooltip={title} onPress={() => onTurn(entry, turn)}>
                 {`${open ? '收起' : '展开'}请求 (${turn.requestCount})`}
               </Button>
             ) : null}
@@ -1195,7 +1193,6 @@ function turnList(entry: HeldReport) {
   const start = shown[0]?.number ?? 0
   const range = numbered > 1 ? `${start}–${start - numbered + 1}` : String(start)
   const position = numbered > 0 ? '显示 ' + range + ' / ' + page.turnCount + ' 轮' : '共 ' + page.turnCount + ' 轮'
-  const busy = pager.loading || read(refreshing)
   const open = openedIds(entry)
   const hasNewer = pager.index > 0
   const hasOlder = pager.index + 1 < pager.pages.length || pager.hasMore
@@ -1222,12 +1219,12 @@ function turnList(entry: HeldReport) {
       {hasNewer || hasOlder ? (
         <Row gap="xs" wrap>
           {hasNewer ? (
-            <Button size="sm" variant="ghost" disabled={busy} onPress={() => moveTurnPage(entry, -1)}>
+            <Button size="sm" variant="ghost" disabled={pager.loading} onPress={() => moveTurnPage(entry, -1)}>
               较新轮次
             </Button>
           ) : null}
           {hasOlder ? (
-            <Button size="sm" variant="outline" disabled={busy} onPress={() => moveTurnPage(entry, 1)}>
+            <Button size="sm" variant="outline" disabled={pager.loading} onPress={() => moveTurnPage(entry, 1)}>
               {pager.loading ? '加载中…' : '加载更早轮次'}
             </Button>
           ) : null}
@@ -1253,7 +1250,7 @@ function ready(entry: HeldReport) {
           <Stack gap="xs">
             {error ? <Text size="xs">{error}</Text> : null}
             <Text size="xs">{snapshotChanged ? staleMessage : expiredMessage}</Text>
-            <Button size="xs" variant="outline" disabled={read(refreshing)} onPress={onRefresh}>
+            <Button size="xs" variant="outline" onPress={onRefresh}>
               {snapshotChanged ? '刷新首页' : '重试'}
             </Button>
           </Stack>
@@ -1291,7 +1288,7 @@ function unavailable(state: FocusState) {
       <Stack gap="xs">
         {command ? <Code block>{command}</Code> : null}
         {detail ? <Text size="xs" muted truncate>{detail}</Text> : null}
-        <Button size="sm" variant="outline" disabled={read(refreshing)} onPress={onRefresh}>重试</Button>
+        <Button size="sm" variant="outline" onPress={onRefresh}>重试</Button>
       </Stack>
     </EmptyState>
   )
