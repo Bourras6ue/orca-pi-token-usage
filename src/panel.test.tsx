@@ -333,7 +333,7 @@ test('uses first and last prompts as distinct card lines, with no redundant sing
   assert.match(String(items[2]?.props.description), /^最新：最后一次提问 字+…$/)
   assert.equal(items[2]?.label?.length, 80)
   assert.equal(String(items[2]?.props.description).length, 83)
-  assert.doesNotMatch(items[2]?.text ?? '', /\d+ 轮/)
+  assert.ok(!/\d+ 轮/u.test(items[2]?.text ?? ''))
   assert.deepEqual(v.findAll({ type: 'RelativeTime' }).map((item) => item.props.at), state.activeSessions.map((agent) => agent.updatedAt ?? agent.stateStartedAt))
   await v.press(items[1]!)
   assert.equal(v.find({ label: sessionBeta.title })?.props.current, true)

@@ -4,7 +4,7 @@
 
 本版本相对 v0.2 的核心演进：
 1. **彻底移除 SSH 源选择 UI 与全量历史会话下拉框**：基于原生 Orca 配对通道无缝跨机跟随，协议精简为 `piTokens.focus`、`piTokens.report`、`piTokens.requests`、`piTokens.content`；顶部状态栏直接呈现主机身份徽章（`本机` / `远端 · <主机名>`）、工作区名、精确开关与强制刷新按钮。
-2. **多会话切换卡升级为双行高区分度布局（`kind === 'multiple'`）**：不再裸露 UUID；每项展示主标题（显式会话名 → 首次用户提问 → 空会话兜底 `Pi · <短 ID>`）、副标题（最后一次用户提问，单轮或相同时隐藏）与元信息行（状态 · 轮数 · 相对活跃时间）。
+2. **多会话切换卡升级为双行高区分度布局（`kind === 'multiple'`）**：不再裸露 UUID；每项展示主标题（手动设置的 Orca 聊天标签名 → Pi 会话名 → 提问摘要 → `Pi · <短 ID>`）、副标题（最后一次用户提问，单轮或相同时隐藏）与元信息行（状态 · 轮数 · 相对活跃时间）。
 3. **新增远端工作区不可用状态（`kind === 'remote_unavailable'`）**：立即清空旧数据，按 8 种 `FocusIssueCode` 提供明确的窄栏提示文案、前置条件指引与「重试」操作。
 4. **保留 v0.2 已验证的核心结构**：Hero 双粒度总用量主卡、活跃模型总用量汇总（仅缺 `cost` 不隐藏占比）、2×2 四分项语义色矩阵、轮次短预览折叠与单槽位按需展开原文、事件刷新不误收起同快照展开态。
 
@@ -58,7 +58,7 @@
 
 | 层级 | 来源字段 | 渲染规则与截断约束 |
 | --- | --- | --- |
-| **主标题**（1 行截断） | `agent.title` | 协议保证优先级：`显式会话名 → 首次用户提问 → 无消息空会话兜底 "Pi · <短 ID>"`。前端防御性裁剪单行上限 `80` 字符（压缩换行为空格），传给 `ListItem.title` |
+| **主标题**（1 行截断） | `agent.title` | 优先用手动设置的 Orca 聊天标签名，其次用 Pi 会话名、首条提问；大日志读不到首问时可用最近提问，最后用 `Pi · <短 ID>`。Orca 的标签名由工作进程按工作区和 Pi 会话 ID 从本机 Orca 元数据只读匹配；不存在或匹配不唯一时回退到 Pi 日志。前端防御性裁剪单行上限 `80` 字符（压缩换行为空格），传给 `ListItem.title` |
 | **副标题**（1 行截断，柔和色） | `agent.lastPrompt` | 仅当 `agent.lastPrompt !== null` 且非空时展示，前缀 `最新：`（前端裁剪单行上限 `80` 字符），传给 `ListItem.description`。**单轮会话或 `lastPrompt === null` 时不传 `description`，整行隐藏，绝不重复主标题** |
 | **元信息行**（1 行紧凑） | `agent.state`、`agent.turnCount`、`agent.updatedAt` | 作为 `ListItem` 的 `children` 渲染：`<Row gap="xs" align="center" wrap>` 内放状态 `<Badge>` + `<Text size="xs" muted>` 拼接轮数与活跃时间：<br>- `turnCount !== null` 时显示 `{turnCount} 轮`<br>- `updatedAt !== null` 时显示 `<RelativeTime at={agent.updatedAt} muted />`<br>- 两者同时存在时以 `·` 分隔（如 `12 轮 · 2分钟前`） |
 

@@ -40,6 +40,34 @@ export async function withFixture(files, use) {
   }
 }
 
+export async function withOrcaChatRecords(dir, records, use) {
+  const sqlite = process.getBuiltinModule?.('node:sqlite')
+  if (!sqlite) return // The plugin treats this SQLite module as optional on older Node versions.
+  const db = new sqlite.DatabaseSync(join(dir, 'agent-session-domain.db'))
+  try {
+    db.exec('CREATE TABLE agent_session_records (session_id TEXT, record_json TEXT); ' +
+      'CREATE TABLE agent_session_tabs (session_id TEXT)')
+    const add = db.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+    const openTab = db.prepare('INSERT INTO agent_session_tabs VALUES (?)')
+    for (const [i, { nativeId, workspaceId, title, source = 'user', open = true, previousIds = [] }] of records.entries()) {
+      const id = `chat-${i}`
+      add.run(id, JSON.stringify({ schemaVersion: 2, provider: 'pi', location: { workspaceId }, conversationName: title,
+        conversationNameSource: source, providerHandleChain: [...previousIds, nativeId].map((nativeId) => ({ handle: { agent: 'pi', nativeId } })) }))
+      if (open) openTab.run(id)
+    }
+  } finally {
+    db.close()
+  }
+  const old = process.env.ORCA_USER_DATA_PATH
+  process.env.ORCA_USER_DATA_PATH = dir
+  try {
+    await use()
+  } finally {
+    if (old === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = old
+  }
+}
+
 export async function withMockOrca(script, use) {
   // Windows does not execute shebang scripts; Windows path resolution is covered separately.
   if (process.platform === 'win32') return

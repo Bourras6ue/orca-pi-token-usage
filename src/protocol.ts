@@ -57,7 +57,7 @@ export interface Turn {
 
 export interface Session {
   id: string
-  /** Primary title: explicit session name -> first user prompt -> "Pi · <shortId>". */
+  /** Manual Orca chat title, Pi session name, prompt preview or "Pi · <shortId>". */
   title: string
   /** Latest user prompt when distinct from title; null on single-turn or empty sessions. */
   lastPrompt: string | null
@@ -69,7 +69,7 @@ export interface Session {
 
 export interface FocusAgent {
   sessionId: string
-  /** Primary title: explicit session name -> first user prompt -> "Pi · <shortId>". */
+  /** Manual Orca chat title, Pi session name, prompt preview or "Pi · <shortId>". */
   title: string
   /** Latest user prompt when distinct from title; null on single-turn or empty sessions. */
   lastPrompt: string | null

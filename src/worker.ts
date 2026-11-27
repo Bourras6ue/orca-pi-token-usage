@@ -1,4 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { readOrcaChatTitles } from './backend/orca-chat-titles.mjs'
 import { createOrcaRemote, focusIssue, type RemoteTarget } from './backend/orca-remote.mjs'
 import { decodeRequest, normalizePiSessionId, runUsage } from './backend/pi-usage.mjs'
 import { protocolVersion, type FocusAgent, type FocusState } from './protocol'
@@ -24,15 +25,20 @@ function listAgents(orca: OrcaWorkerApi, workspaceId: string | null, signal: Abo
 
 async function matchAgents(orca: OrcaWorkerApi, { agents }: Awaited<ReturnType<typeof listAgents>>,
   workspaceId: string | null, workspaceName: string | null, signal: AbortSignal): Promise<FocusState> {
-  const candidates = agents.flatMap(({ agent, sessionId: raw, state, stateStartedAt }) => {
+  const nativeIds = new Set<string>()
+  const candidates = agents.flatMap(({ agent, sessionId: raw, state, stateStartedAt, terminalId }) => {
     const sessionId = agent === 'pi' ? normalizePiSessionId(raw) : null
-    return sessionId ? [{ sessionId, state, stateStartedAt }] : []
+    if (!sessionId) return []
+    if (terminalId === null) nativeIds.add(sessionId)
+    return [{ sessionId, state, stateStartedAt }]
   }).sort((a, b) => priority(b.state) - priority(a.state) || b.stateStartedAt - a.stateStartedAt)
   if (!candidates.length) return localFocus(workspaceId, workspaceName)
 
   const sessionsDir = setting(await orca.settings.get('localSessionsDir'))
+  signal.throwIfAborted()
+  const sessionTitles = readOrcaChatTitles(workspaceId, nativeIds)
   const sessionIds = new Set(candidates.map(({ sessionId }) => sessionId))
-  const { sessions } = await runUsage({ action: 'sessions', sessionsDir }, { signal, sessionIds })
+  const { sessions } = await runUsage({ action: 'sessions', sessionsDir }, { signal, sessionIds, sessionTitles })
   const available = new Map(sessions.map((session) => [session.id, session]))
   const matches = new Map<string, FocusAgent>()
   for (const candidate of candidates) {
@@ -101,7 +107,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         signal.throwIfAborted()
         return {
           ...localFocus(workspaceId, workspaceName), ...target,
-          kind: 'remote_unavailable', issue: focusIssue(remoteError),
+          kind: 'remote_unavailable' as const, issue: focusIssue(remoteError),
         }
       }
     }

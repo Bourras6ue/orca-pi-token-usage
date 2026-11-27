@@ -14,5 +14,5 @@ export function decodeRequest(input: unknown): { action: UsageAction['action']; 
 
 export function runUsage<T extends UsageAction>(
   request: T & { sessionsDir?: string },
-  options?: { signal?: AbortSignal; sessionIds?: ReadonlySet<string> },
+  options?: { signal?: AbortSignal; sessionIds?: ReadonlySet<string>; sessionTitles?: ReadonlyMap<string, string> },
 ): Promise<UsageResult<T>>

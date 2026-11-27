@@ -1,5 +1,5 @@
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { fixtureSession, fixtureSessionId, sessionFilename, withFixture, withMockOrca } from './backend/test-fixture.mjs'
+import { fixtureSession, fixtureSessionId, sessionFilename, withFixture, withMockOrca, withOrcaChatRecords } from './backend/test-fixture.mjs'
 import * as main from './worker'
 
 const capabilities = ['settings:own', 'agent:read', 'workspace:read']
@@ -25,7 +25,7 @@ test('matches native paths and terminal UUIDs, preferring persisted session meta
     const host = mockHost({ capabilities, settings: { localSessionsDir: sessionsDir } })
     const worker = await mountWorker(main, { host })
     const native = { ...agent, sessionId: `/not/opened/${filename}`, state: 'working', stateStartedAt: 5 }
-    const terminal = { ...agent, sessionId: terminalId, title: 'Ignored Orca title', state: 'blocked', stateStartedAt: 9 }
+    const terminal = { ...agent, terminalId: 'terminal-pane', sessionId: terminalId, title: 'Ignored terminal title', state: 'blocked', stateStartedAt: 9 }
     try {
       host.respond('workspace.readContext', null)
       assert.deepEqual(await worker.request('piTokens.focus'), empty)
@@ -67,6 +67,55 @@ test('matches native paths and terminal UUIDs, preferring persisted session meta
     } finally {
       await worker.deactivate()
     }
+  })
+})
+
+test('prefers only matched manual Orca chat names, with the latest prompt as subtitle', async () => {
+  const largeId = '28e68f80-17a7-4e10-8add-e528a4720c84'
+  const fallbackId = '29e68f80-17a7-4e10-8add-e528a4720c84'
+  const terminalId = '30e68f80-17a7-4e10-8add-e528a4720c84'
+  const conflictId = '31e68f80-17a7-4e10-8add-e528a4720c84'
+  const largeFile = sessionFilename(largeId)
+  const [header, , ...messages] = fixtureSession.replace(fixtureSessionId, largeId).split('\n')
+  const largeSession = [header, JSON.stringify({ type: 'custom', id: 'name', parentId: null, data: 'x'.repeat(270 * 1024) }),
+    ...messages.slice(0, -1), '{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"Latest question"}}', ''].join('\n')
+  await withFixture({
+    [sessionFilename(fixtureSessionId)]: fixtureSession,
+    [largeFile]: largeSession,
+    [sessionFilename(fallbackId)]: fixtureSession.replace(fixtureSessionId, fallbackId),
+    [sessionFilename(terminalId)]: fixtureSession.replace(fixtureSessionId, terminalId),
+    [sessionFilename(conflictId)]: fixtureSession.replace(fixtureSessionId, conflictId),
+  }, async (dir) => {
+    const { workspaceId } = context
+    const record = (nativeId: string, title: string) => ({ nativeId, title, workspaceId })
+    await withOrcaChatRecords(dir, [
+      record(fixtureSessionId, 'Single-turn tab'),
+      record(`C:\\pi\\${largeFile}`, 'Long chat tab'),
+      record(terminalId, 'Do not apply to a terminal'),
+      { ...record(fallbackId, 'Automatic title'), source: 'generated' },
+      { ...record(fallbackId, 'Other workspace'), workspaceId: 'folder:other' },
+      { ...record(fallbackId, 'Closed chat'), open: false },
+      { ...record('32e68f80-17a7-4e10-8add-e528a4720c84', 'Previous handle'), previousIds: [fallbackId] },
+      record(conflictId, 'First tab with shared session'), record(conflictId, 'Second tab with shared session'),
+    ], async () => {
+      const host = mockHost({ capabilities, settings: { localSessionsDir: dir }, results: {
+        'workspace.readContext': context,
+        'agents.list': { agents: [
+          ...[fixtureSessionId, largeId, fallbackId, conflictId].map((sessionId) => ({ ...agent, sessionId })),
+          { ...agent, sessionId: terminalId, terminalId: 'terminal-pane' },
+        ] },
+      } })
+      const worker = await mountWorker(main, { host })
+      try {
+        const { activeSessions } = await worker.request('piTokens.focus')
+        assert.deepEqual(activeSessions.map(({ title, lastPrompt }) => [title, lastPrompt]), [
+          ['Single-turn tab', null], ['Long chat tab', 'Latest question'],
+          ['Synthetic session', null], ['Synthetic session', null], ['Synthetic session', null],
+        ])
+      } finally {
+        await worker.deactivate()
+      }
+    })
   })
 })
 

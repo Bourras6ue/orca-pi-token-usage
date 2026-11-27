@@ -72,7 +72,8 @@ const requestC: UsageRequest = {
 
 /** Newest page first. `offset` skips that many newest turns; requests stay chronological. */
 export function reportFor(sessionId: string, offset = 0): Report {
-  const base = { version: protocolVersion, sessionId, snapshot: snapshotFor(sessionId) }
+  const base: Pick<Report, 'version' | 'sessionId' | 'snapshot'> =
+    { version: protocolVersion, sessionId, snapshot: snapshotFor(sessionId) }
   if (sessionId === sessionAlpha.id) {
     return {
       ...base,
@@ -100,7 +101,8 @@ export function reportFor(sessionId: string, offset = 0): Report {
 }
 
 export function requestsFor(turnId: string, offset = 0, sessionId = sessionAlpha.id): RequestPage {
-  const page = { version: protocolVersion, sessionId, turnId, snapshot: snapshotFor(sessionId) }
+  const page: Pick<RequestPage, 'version' | 'sessionId' | 'turnId' | 'snapshot'> =
+    { version: protocolVersion, sessionId, turnId, snapshot: snapshotFor(sessionId) }
   if (turnId === turn3.id) {
     if (offset > 0) return { ...page, requests: [requestC], hasMore: false }
     return { ...page, requests: [requestA, requestB], hasMore: true }

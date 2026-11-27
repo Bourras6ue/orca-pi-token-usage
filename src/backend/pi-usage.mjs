@@ -277,7 +277,7 @@ async function metadataTail(handle, size, signal) {
   return { name, last }
 }
 
-async function readMetadata({ path, id }, signal) {
+async function readMetadata({ path, id }, signal, sessionTitles) {
   return await withSessionFile(path, async (handle, stats) => {
     const size = Number(stats.size)
     const header = await readHeader(handle, size, id, signal)
@@ -309,7 +309,7 @@ async function readMetadata({ path, id }, signal) {
       last = head?.position === tail.last?.position ? null : tail.last?.prompt
     }
     await assertFileEpoch(path, handle, fileEpoch(stats))
-    const sessionName = name ?? text(header.name)
+    const sessionName = sessionTitles?.get(id) ?? name ?? text(header.name)
     const title = sessionName ?? first ?? (size > METADATA_FULL_BYTES ? last : null) ?? `Pi · ${id.slice(0, 8)}`
     return {
       id, title, lastPrompt: last && last !== title && (sessionName || first) ? last : null, turnCount,
@@ -339,13 +339,13 @@ async function rankFiles(candidates, truncated, signal) {
   return { files, truncated }
 }
 
-async function listSessions(files, truncated, signal) {
+async function listSessions(files, truncated, signal, sessionTitles) {
   const sessions = new Map()
   // Limit title and header reads even if the newest files are not Pi logs.
   for (const file of files.slice(0, SESSION_LIMIT * 3)) {
     signal?.throwIfAborted()
     try {
-      const session = await readMetadata(file, signal)
+      const session = await readMetadata(file, signal, sessionTitles)
       if (session && !sessions.has(session.id)) sessions.set(session.id, session)
     } catch {
       signal?.throwIfAborted()
@@ -895,7 +895,7 @@ function responsePage(base, values, key, flag, offset, limit, project = (value) 
   return response
 }
 
-export async function runUsage(input, { signal, sessionIds } = {}) {
+export async function runUsage(input, { signal, sessionIds, sessionTitles } = {}) {
   const { action, offset, sessionsDir, sessionId, turnId, requestId, snapshot } = decodeRequest(input)
   try {
     signal?.throwIfAborted()
@@ -904,7 +904,7 @@ export async function runUsage(input, { signal, sessionIds } = {}) {
     const candidates = action === 'sessions' && sessionIds ?
       discovered.candidates.filter(({ id }) => sessionIds.has(id)) : discovered.candidates
     const { files, truncated } = await rankFiles(candidates, discovered.truncated, signal)
-    if (action === 'sessions') return await listSessions(files, truncated, signal)
+    if (action === 'sessions') return await listSessions(files, truncated, signal, sessionTitles)
     const includeContent = action === 'content'
     const branch = await readSession(files, sessionId, snapshot, truncated, signal, includeContent)
     const turns = groupTurns(branch.entries, includeContent)
