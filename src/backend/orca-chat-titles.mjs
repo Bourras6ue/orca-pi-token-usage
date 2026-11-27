@@ -8,7 +8,7 @@ function userDataDir() {
   const home = homedir()
   if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'Orca')
   if (process.platform === 'win32') return join(isAbsolute(APPDATA ?? '') ? APPDATA : join(home, 'AppData', 'Roaming'), 'Orca')
-  if (process.platform === 'linux') return join(isAbsolute(XDG_CONFIG_HOME ?? '') ? XDG_CONFIG_HOME : join(home, '.config'), 'Orca')
+  if (process.platform === 'linux') return join(isAbsolute(XDG_CONFIG_HOME ?? '') ? XDG_CONFIG_HOME : join(home, '.config'), 'orca')
   return null
 }
 
