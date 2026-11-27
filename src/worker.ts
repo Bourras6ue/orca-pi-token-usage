@@ -1,0 +1,137 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import { createOrcaRemote, focusIssue, type RemoteTarget } from './backend/orca-remote.mjs'
+import { decodeRequest, normalizePiSessionId, runUsage } from './backend/pi-usage.mjs'
+import { protocolVersion, type FocusAgent, type FocusState } from './protocol'
+
+function setting(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function priority(state: FocusAgent['state']): number {
+  return state === 'working' || state === 'blocked' ? 1 : 0
+}
+
+function localFocus(workspaceId: string | null, workspaceName: string | null, activeSessions: FocusAgent[] = []): FocusState {
+  return {
+    version: protocolVersion, environmentId: null, hostName: '本机', workspaceId, workspaceName, activeSessions,
+    kind: activeSessions.length === 0 ? 'none' : activeSessions.length === 1 ? 'single' : 'multiple', issue: null,
+  }
+}
+
+function listAgents(orca: OrcaWorkerApi, workspaceId: string | null, signal: AbortSignal) {
+  return orca.host.call('agents.list', workspaceId ? { workspaceId } : undefined, { signal })
+}
+
+async function matchAgents(orca: OrcaWorkerApi, { agents }: Awaited<ReturnType<typeof listAgents>>,
+  workspaceId: string | null, workspaceName: string | null, signal: AbortSignal): Promise<FocusState> {
+  const candidates = agents.flatMap(({ agent, sessionId: raw, state, stateStartedAt }) => {
+    const sessionId = agent === 'pi' ? normalizePiSessionId(raw) : null
+    return sessionId ? [{ sessionId, state, stateStartedAt }] : []
+  }).sort((a, b) => priority(b.state) - priority(a.state) || b.stateStartedAt - a.stateStartedAt)
+  if (!candidates.length) return localFocus(workspaceId, workspaceName)
+
+  const sessionsDir = setting(await orca.settings.get('localSessionsDir'))
+  const sessionIds = new Set(candidates.map(({ sessionId }) => sessionId))
+  const { sessions } = await runUsage({ action: 'sessions', sessionsDir }, { signal, sessionIds })
+  const available = new Map(sessions.map((session) => [session.id, session]))
+  const matches = new Map<string, FocusAgent>()
+  for (const candidate of candidates) {
+    const session = available.get(candidate.sessionId)
+    if (session && !matches.has(candidate.sessionId)) {
+      const { title, lastPrompt, turnCount, updatedAt } = session
+      matches.set(candidate.sessionId, { ...candidate, title, lastPrompt, turnCount, updatedAt })
+    }
+  }
+  return localFocus(workspaceId, workspaceName, [...matches.values()])
+}
+
+function workspaceNotFound(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return ('code' in error && error.code === 'selector_not_found') ||
+    ('message' in error && typeof error.message === 'string' && /no workspace has this id|selector_not_found/iu.test(error.message))
+}
+
+function invalidParams(message: string): Error {
+  return Object.assign(new Error(message), { code: 'invalid_params' })
+}
+
+function environment(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value !== 'string' || !value.trim()) throw invalidParams('Orca 配对主机 ID 无效。')
+  return value
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const remote = createOrcaRemote()
+  const bridgeOptions = async (signal: AbortSignal) => {
+    const orcaCliPath = await orca.settings.get('orcaCliPath')
+    // The bridge validates the original string before trimming; controls must not be stripped first.
+    return { orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath : undefined, signal }
+  }
+  const sessionsDir = async () => setting(await orca.settings.get('localSessionsDir'))
+
+  orca.panels.handle('piTokens.focus', async (input, { signal }) => {
+    if (input?.workspaceId !== undefined) {
+      const workspaceId = input.workspaceId
+      if (typeof workspaceId !== 'string' || !workspaceId.trim() || workspaceId.length > 4096 ||
+          /[\u0000-\u001f\u007f-\u009f]/u.test(workspaceId)) throw invalidParams('Orca 工作区 ID 无效。')
+      const workspaceName = setting(input.workspaceName) ?? null
+      return matchAgents(orca, await listAgents(orca, workspaceId, signal), workspaceId, workspaceName, signal)
+    }
+
+    if (input?.forceRefresh === true) remote.clear()
+    const context = await orca.host.call('workspace.readContext', undefined, { signal })
+    if (!context) return localFocus(null, null)
+    const workspaceId = context.workspaceId || null
+    const workspaceName = context.displayName || null
+    let result: Awaited<ReturnType<typeof listAgents>>
+    try {
+      result = await listAgents(orca, workspaceId, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!workspaceId || !workspaceNotFound(error)) throw error
+      let target: RemoteTarget | undefined
+      try {
+        const options = await bridgeOptions(signal)
+        target = await remote.resolveWorkspace(workspaceId, options)
+        const focus = await remote.request(target.environmentId, 'piTokens.focus',
+          { workspaceId, workspaceName: workspaceName ?? undefined }, options)
+        return { ...focus, ...target }
+      } catch (remoteError) {
+        signal.throwIfAborted()
+        return {
+          ...localFocus(workspaceId, workspaceName), ...target,
+          kind: 'remote_unavailable', issue: focusIssue(remoteError),
+        }
+      }
+    }
+    return matchAgents(orca, result, workspaceId, workspaceName, signal)
+  })
+
+  orca.panels.handle('piTokens.report', async (input, { signal }) => {
+    const query = { sessionId: input?.sessionId, offset: input?.offset, snapshot: input?.snapshot }
+    const request = { action: 'report' as const, ...query }
+    const id = environment(input?.environmentId)
+    if (!id) return runUsage({ ...request, sessionsDir: await sessionsDir() }, { signal })
+    decodeRequest(request)
+    return remote.request(id, 'piTokens.report', query, await bridgeOptions(signal))
+  })
+
+  orca.panels.handle('piTokens.requests', async (input, { signal }) => {
+    const query = { sessionId: input?.sessionId, turnId: input?.turnId, offset: input?.offset, snapshot: input?.snapshot }
+    const request = { action: 'requests' as const, ...query }
+    const id = environment(input?.environmentId)
+    if (!id) return runUsage({ ...request, sessionsDir: await sessionsDir() }, { signal })
+    decodeRequest(request)
+    return remote.request(id, 'piTokens.requests', query, await bridgeOptions(signal))
+  })
+
+  orca.panels.handle('piTokens.content', async (input, { signal }) => {
+    const query = { sessionId: input?.sessionId, turnId: input?.turnId, requestId: input?.requestId, snapshot: input?.snapshot }
+    const request = { action: 'content' as const, ...query }
+    const id = environment(input?.environmentId)
+    if (!id) return runUsage({ ...request, sessionsDir: await sessionsDir() }, { signal })
+    decodeRequest(request)
+    return remote.request(id, 'piTokens.content', query, await bridgeOptions(signal))
+  })
+}
