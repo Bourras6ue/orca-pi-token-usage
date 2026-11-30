@@ -221,6 +221,37 @@ test('validates all four response shapes, nested whitelist fields and response i
   await assert.rejects(remote.request('paired', 'piTokens.content', { ...turnScope, requestId: 'a' }), { code: 'remote_error' })
 })
 
+test('validates paired quota replies and never accepts one source as another', async () => {
+  let envelopeResult
+  const timeouts = []
+  const remote = createOrcaRemote({ run: async (args) => {
+    if (args[0] === 'environment') return envList('paired')
+    const flag = args.indexOf('--timeout-ms')
+    timeouts.push(args[flag + 1])
+    return envelopeResult
+  } })
+  const figures = (source) => ({ version: 1, source, observedAt: 0, stale: false, issue: null, accounts: [] })
+  for (const source of ['codex', 'antigravity']) {
+    const value = figures(source)
+    envelopeResult = envelope('piTokens.localQuota', value)
+    assert.deepEqual(await remote.request('paired', 'piTokens.localQuota', { source }), value)
+    // Another source's figures, an unreadable issue, an excess field or a wrong version are refused.
+    envelopeResult = envelope('piTokens.localQuota', figures(source === 'codex' ? 'antigravity' : 'codex'))
+    await assert.rejects(remote.request('paired', 'piTokens.localQuota', { source }), { code: 'remote_error' })
+    for (const changes of [{ source: 'cursor' }, { issue: 'future_issue' }, { accounts: [{ id: 'a', label: null,
+      observedAt: null, stale: false, issue: null, pools: [], extra: true }] }]) {
+      envelopeResult = envelope('piTokens.localQuota', { ...value, ...changes })
+      await assert.rejects(remote.request('paired', 'piTokens.localQuota', { source }), { code: 'remote_error' })
+    }
+    envelopeResult = envelope('piTokens.localQuota', { ...value, version: 2 })
+    await assert.rejects(remote.request('paired', 'piTokens.localQuota', { source }), { code: 'remote_plugin_outdated' })
+  }
+  // A refresh keeps the long timeout this read needs.
+  envelopeResult = envelope('piTokens.localQuota', figures('codex'))
+  await remote.request('paired', 'piTokens.localQuota', { source: 'codex', forceRefresh: true })
+  assert.deepEqual(timeouts.slice(-2), ['25000', '90000'])
+})
+
 test('execFile sends JSON as one argument, sanitizes routing env, unwraps two results and decodes nonzero CLI errors',
   { skip: process.platform === 'win32' }, async () => {
     const keys = ['ORCA_PAIRING_CODE', 'ORCA_REMOTE_PAIRING', 'ORCA_ENVIRONMENT', 'ORCA_CLI_COMMAND', 'GIT_TERMINAL_PROMPT']

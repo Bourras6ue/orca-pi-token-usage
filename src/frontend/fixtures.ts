@@ -1,4 +1,4 @@
-import { protocolVersion, type ContentResponse, type FocusAgent, type FocusIssue, type FocusState, type Report, type RequestPage, type Session, type Turn, type UsageRequest } from '../protocol'
+import { protocolVersion, type ContentResponse, type FocusAgent, type FocusIssue, type FocusState, type LocalQuotaResult, type LocalQuotaSource, type Report, type RequestPage, type Session, type Turn, type UsageRequest } from '../protocol'
 
 /** Extra untyped fields must not reach the panel, even in an expanded card. */
 export const decoyText = 'UNRECOGNIZED_FIELD_DO_NOT_SHOW'
@@ -111,6 +111,96 @@ export function requestsFor(turnId: string, offset = 0, sessionId = sessionAlpha
     return { ...page, requests: [{ ...requestB, id: 'req-turn-2', model: 'missing-model', durationMs: null, usage: turn2.usage }], hasMore: false }
   }
   return { ...page, requests: [], hasMore: false }
+}
+
+/** Local quota fixtures: synthetic accounts only, with an opaque id and a safe alias. */
+export const quotaObservedAt = at
+
+export function quotaEmpty(source: LocalQuotaSource): LocalQuotaResult {
+  return { version: 1, source, observedAt: at, stale: false, issue: null, accounts: [] }
+}
+
+/** Codex answers for two accounts, one of them expired; Antigravity separates first- and third-party pools. */
+export function quotaFor(source: LocalQuotaSource): LocalQuotaResult {
+  if (source === 'codex') {
+    return {
+      version: 1, source, observedAt: at, stale: false, issue: null,
+      accounts: [
+        {
+          id: 'acct-work', label: '工作账户（合成）', observedAt: at, stale: false, issue: null,
+          pools: [{
+            id: 'codex-rate', label: '速率池', origin: null,
+            windows: [
+              { durationMins: 300, usedPercent: 34, remainingPercent: 66, resetsAt: at + 3_600_000 },
+              { durationMins: 10080, usedPercent: 82, remainingPercent: 18, resetsAt: at + 4 * 86_400_000 }
+            ]
+          }]
+        },
+        { id: 'acct-backup', label: null, observedAt: at - 3_600_000, stale: true, issue: 'expired', pools: [] }
+      ]
+    }
+  }
+  return {
+    version: 1, source, observedAt: at - 600_000, stale: false, issue: null,
+    accounts: [{
+      id: 'acct-gemini', label: null, displayName: '合成 Antigravity 账户', observedAt: at - 600_000, stale: false, issue: null,
+      pools: [
+        { id: 'gemini-pool', label: 'Gemini 共享额度池', origin: 'first_party', windows: [{ durationMins: null, usedPercent: 20, remainingPercent: 80, resetsAt: null }] },
+        { id: 'claude-pool', label: 'Claude 共享额度池', origin: 'third_party', windows: [
+          { durationMins: 300, usedPercent: 55, remainingPercent: 45, resetsAt: null },
+          { durationMins: 10080, usedPercent: 12, remainingPercent: 88, resetsAt: null }
+        ] }
+      ]
+    }]
+  }
+}
+
+export function antigravityThreeAccounts(): LocalQuotaResult {
+  const result = quotaFor('antigravity')
+  const account = result.accounts[0]!
+  const gemini = account.pools[0]!
+  const claude = account.pools[1]!
+  return {
+    ...result,
+    accounts: [
+      { ...account, label: '合成别名 A', displayName: '  合成\n显示\u202e账户 A  ', pools: [
+        { ...gemini, windows: [...gemini.windows, { durationMins: 300, usedPercent: 25, remainingPercent: 75, resetsAt: null }] },
+        claude,
+        { id: 'unlabelled-pool', label: null, origin: null, windows: [{ durationMins: 300, usedPercent: null, remainingPercent: 30, resetsAt: null }] }
+      ] },
+      { ...account, id: 'acct-synthetic-b', label: '合成别名 B', displayName: '\t\n', pools: [{ ...claude, windows: [claude.windows[1]!] }] },
+      { ...account, id: 'acct-synthetic-c', label: null, displayName: null, observedAt: null, issue: 'forbidden', pools: [] }
+    ]
+  }
+}
+
+/**
+ * Four linked accounts with an opaque id each: one verified as the current local Pi account, two
+ * verified as inactive, and one the companion could not confirm.
+ */
+export function antigravityActiveAccounts(): LocalQuotaResult {
+  const result = quotaFor('antigravity')
+  const account = result.accounts[0]!
+  const gemini = account.pools[0]!
+  const claude = account.pools[1]!
+  return {
+    ...result,
+    accounts: [
+      { ...account, id: 'acct-current-opaque', label: '合成别名 current', displayName: '合成当前账户', active: true, pools: [gemini] },
+      { ...account, id: 'acct-idle-opaque', label: '合成别名 idle', displayName: '合成备用账户', active: false, pools: [claude] },
+      { ...account, id: 'acct-spare-opaque', label: '合成别名 spare', displayName: '合成第三个账户', active: false, pools: [] },
+      { ...account, id: 'acct-unverified-opaque', label: null, displayName: null, pools: [] }
+    ]
+  }
+}
+
+/** The authoritative answer to a switch: a fresh observation where only the chosen account is active. */
+export function antigravitySwitched(current: LocalQuotaResult, accountId: string, observedAt = quotaObservedAt + 60_000): LocalQuotaResult {
+  return {
+    ...current,
+    observedAt,
+    accounts: current.accounts.map((account) => ({ ...account, active: account.id === accountId }))
+  }
 }
 
 export function contentFor(turnId: string, requestId: string | null = null, sessionId = sessionAlpha.id): ContentResponse {

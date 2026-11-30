@@ -24,13 +24,42 @@ import {
   Skeleton,
   Spinner,
   Stack,
+  Switch,
   Text,
   atom,
   type PanelContext,
   type Tone
 } from 'orca'
-import { protocolVersion, type ContentBlock, type FocusAgent, type FocusState, type Report, type Turn, type Usage, type UsageRequest } from './protocol'
+import { protocolVersion, type ContentBlock, type FocusAgent, type FocusState, type LocalQuotaAccount, type LocalQuotaPool, type LocalQuotaResult, type LocalQuotaSource, type LocalQuotaWindow, type Report, type Turn, type Usage, type UsageRequest } from './protocol'
 import { boundedContent, clip, formatAgo, formatCompact, formatCost, formatDuration, formatExact, formatRequestTime, modelShare, remoteIssue } from './frontend/format'
+import {
+  antigravityActive,
+  antigravityModelQuotas,
+  antigravityPoolName,
+  antigravitySwitchable,
+  groupPools,
+  hasQuotaNumbers,
+  hasQuotaObservation,
+  issueCopy,
+  quotaAccountName,
+  quotaDataAge,
+  quotaExhausted,
+  quotaFailure,
+  quotaHeadline,
+  quotaModeLabel,
+  quotaPeriod,
+  quotaPoolsHeadline,
+  quotaProgressLabel,
+  quotaResetStamp,
+  quotaSourceName,
+  quotaSources,
+  quotaSummaryAccount,
+  quotaTone,
+  quotaValue,
+  quotaValueText,
+  readLocalQuota,
+  type QuotaDisplay
+} from './frontend/quota'
 import {
   describeFailure,
   isStaleSnapshot,
@@ -100,6 +129,40 @@ const contentView = atom<ContentView | null>(null)
 let contentController: AbortController | null = null
 const exactNumbers = atom('exactNumbers', false, { persist: 'plugin' })
 
+type QuotaPhase = 'loading' | 'ready' | 'error'
+type QuotaProblem = { badge: string; tone: Tone; message: string; snapshotHelp?: boolean }
+type QuotaSlot = { phase: QuotaPhase; result: LocalQuotaResult | null; problem: QuotaProblem | null; expired: boolean }
+type QuotaSlots = Record<LocalQuotaSource, QuotaSlot>
+
+function freshQuota(): QuotaSlots {
+  const slot = (): QuotaSlot => ({ phase: 'loading', result: null, problem: null, expired: false })
+  return { codex: slot(), antigravity: slot() }
+}
+
+/** Both cards show one device's quotas: this panel's, or the device that owns the focused workspace. */
+const quotaSlots = atom<QuotaSlots>(freshQuota())
+const quotaDisplay = atom<QuotaDisplay>('piTokens.quotaDisplay', 'used', { persist: 'plugin' })
+const quotaRefreshing = atom<Record<LocalQuotaSource, boolean>>({ codex: false, antigravity: false })
+const quotaSectionOpen = atom('piTokens.quotaSectionOpen', null as boolean | null, { persist: 'plugin' })
+const quotaCodexOpen = atom('piTokens.quotaCodexOpen', null as boolean | null, { persist: 'plugin' })
+const antigravityOpenAccounts = atom<ReadonlySet<string>>(new Set())
+const quotaAccountOpen = atom<Partial<Record<LocalQuotaSource, string | null>>>({})
+const quotaShowMore = atom<Partial<Record<LocalQuotaSource, boolean>>>({})
+// One switch at a time: the row that was pressed shows pending and every other switch waits.
+type QuotaSwitchState = { accountId: string; pending: boolean; failed: boolean }
+const antigravitySwitch = atom<QuotaSwitchState | null>(null)
+
+/** Both quota sources read one device at a time: this panel's, or the focused workspace's paired device. */
+type QuotaControls = {
+  controllers: Record<LocalQuotaSource, AbortController>
+  /** Device the cards show: 'local', 'device:<environmentId>' or 'unresolved'. Undefined until focus says which. */
+  scope?: string
+  disposed: boolean
+  /** A local Antigravity account switch replaces identities, so reads started before it cannot publish. */
+  activation: number
+}
+let quotaControls: QuotaControls | null = null
+
 let run: Run | null = null
 
 function emptyPager<T>(): Pager<T> {
@@ -136,6 +199,140 @@ function bump(mine: Run): void {
 
 function live(mine: Run, ticket: number): boolean {
   return run === mine && mine.epoch === ticket && !mine.disposed && !mine.controller.signal.aborted
+}
+
+function writeQuota(source: LocalQuotaSource, slot: QuotaSlot): void {
+  if (source === 'antigravity') {
+    const open = read(antigravityOpenAccounts)
+    const stillLinked = slot.result?.accounts.filter((account) => open.has(account.id)).map((account) => account.id) ?? []
+    if (stillLinked.length !== open.size) set(antigravityOpenAccounts, new Set(stillLinked))
+  }
+  set(quotaSlots, { ...read(quotaSlots), [source]: slot })
+}
+
+function hasSourceObservation(result: LocalQuotaResult): boolean {
+  return result.observedAt !== null || result.accounts.some(hasQuotaObservation)
+}
+
+/** Only the snapshot source may reuse the last panel result when the current list is unknown. */
+function quotaUnavailable(source: LocalQuotaSource, previous: QuotaSlot, problem: QuotaProblem): void {
+  // The panel cannot verify the current Codex login or proxy policy after a transport failure.
+  if (source === 'antigravity' && previous.result && hasSourceObservation(previous.result)) {
+    writeQuota(source, { phase: 'ready', result: previous.result, problem, expired: true })
+    return
+  }
+  writeQuota(source, { phase: 'error', result: null, problem, expired: false })
+}
+
+// A workspace's quotas belong to the device that owns it, so only a device change replaces the cards.
+const unresolvedQuota: QuotaProblem = {
+  badge: '设备未确认', tone: 'warning', message: '无法确认当前工作区所属设备，请先刷新工作区；两个来源都不会改读本机账户。'
+}
+
+function followWorkspace(state: FocusState | null): void {
+  const mine = quotaControls
+  if (!mine || mine.disposed) return
+  const scope = !state ? undefined : state.kind === 'remote_unavailable' ? 'unresolved'
+    : state.environmentId ? `device:${state.environmentId}` : 'local'
+  if (scope === mine.scope) return
+  mine.scope = scope
+  for (const source of quotaSources) {
+    mine.controllers[source].abort()
+    mine.controllers[source] = new AbortController()
+    writeQuota(source, freshQuota()[source])
+  }
+  set(quotaRefreshing, { codex: false, antigravity: false })
+  set(antigravitySwitch, null)
+  set(antigravityOpenAccounts, new Set())
+  if (!scope) return
+  if (scope === 'unresolved') {
+    for (const source of quotaSources) quotaUnavailable(source, freshQuota()[source], unresolvedQuota)
+    return
+  }
+  for (const source of quotaSources) void loadQuota(source)
+}
+
+/** A local workspace reads this device; a paired one reads its owning device and never this one instead. */
+async function loadQuota(source: LocalQuotaSource, forceRefresh = false): Promise<void> {
+  const mine = quotaControls
+  if (!mine || mine.disposed || read(quotaRefreshing)[source]) return
+  const scope = mine.scope
+  if (!scope || scope === 'unresolved') return
+  const state = scope === 'local' ? null : read(focus)
+  const environmentId = state?.environmentId ?? null
+  const workspaceId = state?.workspaceId ?? null
+  const paired = environmentId && workspaceId ? { environmentId, workspaceId } : null
+  const controller = mine.controllers[source]
+  const activation = mine.activation
+  // A reply for a device the panel has left must never be drawn, even if it arrives after the abort.
+  const usable = () => quotaControls === mine && !mine.disposed && !controller.signal.aborted &&
+    mine.scope === scope && (source === 'codex' || mine.activation === activation)
+  const previous = read(quotaSlots)[source]
+  set(quotaRefreshing, { ...read(quotaRefreshing), [source]: true })
+  try {
+    const refreshInput = forceRefresh ? { forceRefresh: true } : {}
+    const raw = paired
+      ? await plugin.request('piTokens.pairedLocalQuota', { source, ...paired, ...refreshInput },
+        { signal: controller.signal, timeoutMs: forceRefresh ? 105_000 : 35_000 })
+      : await plugin.request('piTokens.localQuota', { source, ...refreshInput }, {
+        signal: controller.signal, ...(source === 'antigravity' && forceRefresh ? { timeoutMs: 90_000 } : {})
+      })
+    if (!usable()) return
+    const result = readLocalQuota(raw, source)
+    if (!result) {
+      quotaUnavailable(source, previous, { badge: '版本不符', tone: 'warning', message: '工作进程返回的额度数据无法识别（需要 v1 契约），请重新加载本插件。' })
+      return
+    }
+    const issue = result.issue ? issueCopy(source, result.issue) : null
+    const noAccounts = result.accounts.length === 0
+    // A fresh empty snapshot with no observation is the producer's explicit unlink result.
+    const confirmedEmptySnapshot = source === 'antigravity' && noAccounts && !issue && !result.stale && result.observedAt === null
+    if (noAccounts && !confirmedEmptySnapshot && (issue || (source === 'antigravity' && previous.result?.accounts.length))) {
+      quotaUnavailable(source, previous, issue ?? issueCopy(source, null))
+      return
+    }
+    // The worker owns the current account list and any per-account or per-policy cache.
+    writeQuota(source, { phase: 'ready', result, problem: null, expired: result.stale && hasSourceObservation(result) })
+  } catch (error) {
+    if (!usable()) return
+    quotaUnavailable(source, previous, quotaFailure(source, error))
+  } finally {
+    if (quotaControls === mine && !mine.disposed && !controller.signal.aborted) {
+      set(quotaRefreshing, { ...read(quotaRefreshing), [source]: false })
+    }
+  }
+}
+
+/** Only an explicit press activates an account; mounting, expanding and refreshing never do. */
+async function switchAntigravityAccount(account: LocalQuotaAccount): Promise<void> {
+  const mine = quotaControls
+  if (!mine || mine.disposed || !mine.scope || mine.scope === 'unresolved' || read(antigravitySwitch)?.pending) return
+  const scope = mine.scope
+  const focusState = read(focus)
+  const paired = scope !== 'local' && focusState?.workspaceId && focusState.environmentId &&
+    scope === `device:${focusState.environmentId}` ? { workspaceId: focusState.workspaceId, environmentId: focusState.environmentId } : null
+  if ((!paired && scope !== 'local') || !antigravitySwitchable(account)) return
+  const controller = mine.controllers.antigravity
+  const state = () => quotaControls === mine && !mine.disposed && !controller.signal.aborted && mine.scope === scope
+  set(antigravitySwitch, { accountId: account.id, pending: true, failed: false })
+  try {
+    const raw = paired
+      ? await plugin.request('piTokens.pairedSwitchAntigravityAccount', { ...paired, accountId: account.id }, { signal: controller.signal, timeoutMs: 100_000 })
+      : await plugin.request('piTokens.switchAntigravityAccount', { accountId: account.id }, { signal: controller.signal, timeoutMs: 60_000 })
+    if (!state()) return
+    const result = readLocalQuota(raw, 'antigravity')
+    // The handling device confirms the new identity before it replaces the displayed one.
+    if (!result) {
+      set(antigravitySwitch, { accountId: account.id, pending: false, failed: true })
+      return
+    }
+    mine.activation += 1
+    writeQuota('antigravity', { phase: 'ready', result, problem: null, expired: result.stale && hasSourceObservation(result) })
+    set(antigravitySwitch, null)
+  } catch {
+    if (!state()) return
+    set(antigravitySwitch, { accountId: account.id, pending: false, failed: true })
+  }
 }
 
 function makeTarget(environmentId: string | null, sessionId: string): Target {
@@ -253,6 +450,7 @@ function applyFocus(mine: Run, next: FocusState): Target | null {
   }
   set(target, destination)
   set(focus, next)
+  followWorkspace(next)
   set(phase, destination ? visibleHeld() ? 'ready' : 'loading' : next.kind === 'remote_unavailable' ? 'remote_unavailable' : 'empty')
   if (!destination) set(confirmingWorkspace, false)
   return destination
@@ -547,6 +745,10 @@ export function setup(ctx: PanelContext): void {
     timer: undefined, poll: undefined, workspaceMissing: false, agentEvents: new Map()
   }
   run = mine
+  const quota: QuotaControls = {
+    controllers: { codex: new AbortController(), antigravity: new AbortController() }, disposed: false, activation: 0
+  }
+  quotaControls = quota
   ctx.signal.addEventListener('abort', () => {
     mine.disposed = true
     clearTimeout(mine.timer)
@@ -556,6 +758,9 @@ export function setup(ctx: PanelContext): void {
     mine.controller.abort()
     contentController?.abort()
     contentController = null
+    quota.disposed = true
+    for (const controller of Object.values(quota.controllers)) controller.abort()
+    if (quotaControls === quota) quotaControls = null
   }, { once: true })
   mine.poll = setInterval(() => {
     if (mine.disposed || !read(ctx.visible) || mine.workspaceMissing) return
@@ -582,6 +787,7 @@ export function setup(ctx: PanelContext): void {
         resetSessionList()
         set(target, null)
         set(focus, context ? null : noWorkspace)
+        followWorkspace(context ? null : noWorkspace)
         clearReport()
         set(errorText, null)
         set(refreshing, false)
@@ -590,6 +796,7 @@ export function setup(ctx: PanelContext): void {
       } else if (!first && context) {
         // The event has no host ID. Hide the cache until the new probe confirms the snapshot.
         set(confirmingWorkspace, true)
+        followWorkspace(null)
         cancelUpdate(mine)
       }
       // The first event supplies the subscription's initial context, covered by boot.
@@ -994,13 +1201,17 @@ function turnBody(entry: HeldReport, turn: Turn) {
 
 function tools(locked: boolean) {
   const exact = read(exactNumbers)
+  const hasSession = visibleHeld() !== null
+  const slots = read(quotaSlots)
+  // Exact mode also drives local quota figures once either source has answered.
+  const hasQuota = slots.codex.result !== null || slots.antigravity.result !== null
   return (
     <Row gap="xs" align="center">
       <Button
         size="xs"
         variant={exact ? 'outline' : 'ghost'}
         tone={exact ? 'accent' : 'neutral'}
-        disabled={locked || !visibleHeld()}
+        disabled={!hasSession && !hasQuota}
         onPress={() => set(exactNumbers, !read(exactNumbers))}
       >
         精确
@@ -1008,11 +1219,11 @@ function tools(locked: boolean) {
       {read(refreshing) ? <Spinner label="刷新中" labelHidden /> : (
         <IconButton
           icon="refresh"
-          label="刷新用量"
-          tooltip="重新探测当前工作区并刷新用量"
+          label="刷新工作区与会话用量"
+          tooltip="重新探测当前工作区并刷新 Pi 会话用量"
           size="xs"
           variant="ghost"
-          disabled={locked || !visibleHeld()}
+          disabled={locked || !hasSession}
           onPress={onRefresh}
         />
       )}
@@ -1072,6 +1283,418 @@ function switcher(state: FocusState) {
         </Row>
       ) : null}
     </Stack>
+  )
+}
+
+const quotaLabels: Record<LocalQuotaSource, { idle: string; active: string; tip: string; loading: string }> = {
+  codex: { idle: '刷新 Codex 额度', active: '正在刷新 Codex 额度', tip: '重新读取工作区所属设备的 Codex 账户额度', loading: '加载 Codex 额度' },
+  antigravity: { idle: '刷新 Antigravity 额度', active: '正在刷新 Antigravity 额度', tip: '查询工作区所属设备上 Pi Antigravity 已链接账户的最新额度', loading: '加载 Antigravity 快照' }
+}
+
+function quotaStatus(source: LocalQuotaSource, slot: QuotaSlot): { label: string; tone: Tone } | null {
+  if (slot.problem) return { label: slot.problem.badge, tone: slot.problem.tone }
+  const result = slot.result
+  if (!result) return null
+  if (result.issue) {
+    const copy = issueCopy(source, result.issue)
+    return { label: copy.badge, tone: copy.tone }
+  }
+  const broken = result.accounts.filter((account) => account.issue !== null)
+  if (broken.length > 0 && broken.length < result.accounts.length) return { label: '部分异常', tone: 'warning' }
+  if (broken.length > 0 && broken.length === result.accounts.length) {
+    const copy = issueCopy(source, broken[0]!.issue)
+    return { label: copy.badge, tone: copy.tone }
+  }
+  if (slot.expired) return { label: '已过期', tone: 'warning' }
+  if (!result.accounts.some(hasQuotaNumbers)) return { label: '数值未知', tone: 'neutral' }
+  if (result.accounts.length >= 2) return { label: `${result.accounts.length} 个账户`, tone: 'neutral' }
+  return null
+}
+
+function quotaSectionSummary(slots: QuotaSlots, exact: boolean, mode: QuotaDisplay): string {
+  const parts = quotaSources.map((source) => {
+    const slot = slots[source]
+    const name = quotaSourceName[source]
+    const result = slot.result
+    if (!result) return `${name} ${slot.problem?.badge ?? '读取中'}`
+    const badge = slot.expired ? '（已过期）' : ''
+    if (!result.accounts.some(hasQuotaNumbers)) return `${name} ${quotaStatus(source, slot)?.label ?? '数值未知'}`
+    return `${name}${badge} ${quotaHeadline(result, exact, mode, 1)}`
+  })
+  return clip(parts.join(' · '), 400)
+}
+
+function snapshotHelp() {
+  return <Text size="xs" muted>{read(focus)?.environmentId
+    ? '点击右上角刷新，查询工作区所属设备的 Antigravity 账户。若登录过期，请在该设备更新登录。'
+    : '点击右上角刷新，查询本机 Pi Antigravity 已链接账户。若登录已过期，先更新该账户的登录。'}</Text>
+}
+
+function quotaReset(source: LocalQuotaSource, at: number | null, exact: boolean) {
+  if (at === null) return (
+    <Text size="xs" muted>重置 —</Text>
+  )
+  if (at <= Date.now()) return (
+    <Text size="xs" tone="warning">
+      原定重置时刻已过（<RelativeTime at={at} format="short" tone="warning" />{exact ? ` · ${quotaResetStamp(at, true)}` : ''}）{source === 'codex' ? '，请刷新确认' : ''}
+    </Text>
+  )
+  return (
+    <Text size="xs" muted>
+      重置于 <RelativeTime at={at} format="short" muted />（{quotaResetStamp(at, exact)}）
+    </Text>
+  )
+}
+
+function quotaWindow(source: LocalQuotaSource, accountLabel: string | null, pool: LocalQuotaPool, poolName: string | null, window: LocalQuotaWindow, index: number, exact: boolean, mode: QuotaDisplay) {
+  const period = quotaPeriod(window.durationMins)
+  const used = window.usedPercent
+  const remaining = window.remainingPercent
+  const exhausted = quotaExhausted(used, remaining)
+  const tone = quotaTone(used, remaining)
+  const repeatedPeriod = pool.windows.filter((entry) => quotaPeriod(entry.durationMins) === period).length > 1
+  const cycle = repeatedPeriod ? `${period}（窗口 ${index + 1}）` : period
+  const value = quotaValue(window, mode)
+  const text = quotaValueText(value, mode, exact)
+  const label = quotaProgressLabel(source, accountLabel, poolName, cycle, text)
+  return (
+    <Stack key={`${pool.id}:${index}:${period}`} gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" weight="medium">{period}</Text>
+        <Row gap="xs" align="center" wrap>
+          <Text size="xs" tone={tone} muted={value === null}>{text}</Text>
+          {exhausted ? <Badge tone="danger">已耗尽</Badge> : null}
+        </Row>
+      </Row>
+      {value === null ? null : <Progress label={label} labelHidden value={value} />}
+      {quotaReset(source, window.resetsAt, exact)}
+    </Stack>
+  )
+}
+
+function quotaPool(source: LocalQuotaSource, account: LocalQuotaAccount, accountLabel: string | null, pool: LocalQuotaPool, exact: boolean, mode: QuotaDisplay, showThird: boolean) {
+  const number = account.pools.indexOf(pool) + 1
+  const title = source === 'antigravity' ? antigravityPoolName(pool) ?? '未标注' :
+    pool.label ? clip(pool.label, 48) : account.pools.length > 1 ? `共享池 ${number}` : null
+  const clippedName = title ? clip(title, 24) : null
+  const name = source !== 'antigravity' && pool.label && account.pools.filter((entry) => entry.label && clip(entry.label, 24) === clippedName).length > 1
+    ? `${clippedName}（池 ${number}）` : clippedName
+  return (
+    <Stack key={pool.id} gap="xs">
+      {title || showThird ? (
+        <Row gap="xs" align="center" wrap>
+          {title ? <Box grow shrink><Text size="xs" weight="medium">{title}</Text></Box> : null}
+          {showThird ? <Badge tone="neutral">第三方</Badge> : null}
+        </Row>
+      ) : null}
+      {pool.windows.length === 0
+        ? <Text size="xs" muted>该共享池暂无可用周期数据（—）</Text>
+        : pool.windows.map((window, index) => quotaWindow(source, accountLabel, pool, name, window, index, exact, mode))}
+    </Stack>
+  )
+}
+
+function quotaPools(source: LocalQuotaSource, account: LocalQuotaAccount, accountLabel: string | null, exact: boolean, mode: QuotaDisplay) {
+  if (account.pools.length === 0) return <Text size="xs" muted>该账户暂无共享池数据（—）</Text>
+  const groups = groupPools(account.pools)
+  const grouped = groups[0]?.title !== null
+  const singlePool = account.pools.length === 1 && account.pools[0]!.label === null && account.pools[0]!.origin === null
+  return (
+    <Stack gap="xs">
+      {groups.map((group) => group.title === null ? (
+        <Stack key={group.key} gap="xs">
+          {group.pools.map((pool) => quotaPool(source, account, accountLabel, pool, exact, mode, !grouped && pool.origin === 'third_party' && !singlePool))}
+        </Stack>
+      ) : (
+        <Box key={group.key} padding="xs" radius="sm" background="muted">
+          <Stack gap="xs">
+            <Text size="xs" weight="medium" muted>{group.title}</Text>
+            <Stack gap="xs">
+              {group.pools.map((pool) => quotaPool(source, account, accountLabel, pool, exact, mode, false))}
+            </Stack>
+          </Stack>
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
+function quotaAccountExpired(account: LocalQuotaAccount): boolean {
+  return account.stale && hasQuotaObservation(account)
+}
+
+/** Separate native Text rows per model: a compact glance must never merge two model families. */
+function antigravityQuotaSummary(account: LocalQuotaAccount, exact: boolean, mode: QuotaDisplay) {
+  const rows = antigravityModelQuotas(account.pools, exact, mode)
+  if (rows.length === 0) return <Text size="xs" muted>暂无已确认的 5 小时或 7 天额度</Text>
+  return (
+    <Row gap="xs" align="start">
+      <Text size="xs" muted>{quotaModeLabel(mode)}</Text>
+      <Stack gap="none">
+        {rows.map((row) => <Text key={row.key} size="xs">{row.text}</Text>)}
+      </Stack>
+    </Row>
+  )
+}
+
+function quotaAccountIssue(source: LocalQuotaSource, account: LocalQuotaAccount, exact: boolean, sourceIssue?: LocalQuotaResult['issue']) {
+  const expired = quotaAccountExpired(account)
+  const copy = account.issue && account.issue !== sourceIssue ? issueCopy(source, account.issue) : null
+  if (!copy && !expired) return null
+  return (
+    <Stack gap="xs">
+      {copy && <Text size="xs" tone={copy.tone} muted={copy.tone === 'neutral'}>{copy.message}</Text>}
+      {expired ? <Text size="xs" tone="warning">{`该账户数据已过期 · ${quotaDataAge(account.observedAt, exact)}`}</Text> : null}
+    </Stack>
+  )
+}
+
+function quotaAccounts(source: LocalQuotaSource, result: LocalQuotaResult, exact: boolean, mode: QuotaDisplay) {
+  const accounts = result.accounts
+  if (accounts.length === 0) return <Text size="xs" muted>该来源暂未返回账户数据（无可用数据，不计为 0%）。</Text>
+  if (accounts.length === 1) {
+    const account = accounts[0]!
+    return (
+      <Stack gap="xs">
+        {quotaAccountIssue(source, account, exact, result.issue)}
+        {quotaPools(source, account, account.label ? clip(account.label, 24) : null, exact, mode)}
+      </Stack>
+    )
+  }
+  const selected = read(quotaAccountOpen)[source]
+  const defaultAccount = quotaSummaryAccount(result) ?? accounts[0]!
+  const shown = read(quotaShowMore)[source] ? accounts : accounts.slice(0, 4)
+  const expanded = selected === null ? null : shown.some((account) => account.id === selected) ? selected
+    : shown.includes(defaultAccount) ? defaultAccount.id : shown[0]?.id
+  const remaining = accounts.length - 4
+  return (
+    <Stack gap="xs">
+      {shown.map((account, index) => {
+        const open = expanded === account.id
+        const name = clip(quotaAccountName(account, index), 32)
+        const copy = account.issue ? issueCopy(source, account.issue) : null
+        const title = [name, copy?.badge, quotaAccountExpired(account) ? '已过期' : null].filter(Boolean).join(' · ')
+        const description = `${quotaPoolsHeadline(account.pools, exact, mode)} · ${quotaDataAge(account.observedAt, exact)}`
+        return (
+          <Collapsible key={account.id} title={title} description={clip(description, 240)} open={open}
+            onChange={(next) => set(quotaAccountOpen, { ...read(quotaAccountOpen), [source]: next ? account.id : null })}>
+            {open && (
+              <Stack gap="xs">
+                {quotaAccountIssue(source, account, exact)}
+                {quotaPools(source, account, name, exact, mode)}
+              </Stack>
+            )}
+          </Collapsible>
+        )
+      })}
+      {remaining > 0 && (
+        <Button size="xs" variant="ghost" onPress={() => set(quotaShowMore, { ...read(quotaShowMore), [source]: !read(quotaShowMore)[source] })}>
+          {shown.length === accounts.length ? '收起其余账户' : `展开其余 ${remaining} 个账户`}
+        </Button>
+      )}
+    </Stack>
+  )
+}
+
+function antigravityAccounts(result: LocalQuotaResult, exact: boolean, mode: QuotaDisplay) {
+  const source = 'antigravity'
+  const accounts = result.accounts
+  if (accounts.length === 0) return <Text size="xs" muted>该来源暂未返回账户数据（无可用数据，不计为 0%）。</Text>
+  const shown = read(quotaShowMore)[source] ? accounts : accounts.slice(0, 4)
+  const openAccounts = read(antigravityOpenAccounts)
+  const switching = read(antigravitySwitch)
+  const busy = switching !== null && switching.pending
+  const remaining = accounts.length - 4
+  return (
+    <Stack gap="xs">
+      {shown.map((account, index) => {
+        const name = account.displayName ?? clip(quotaAccountName(account, index), 32)
+        const open = openAccounts.has(account.id)
+        const issue = account.issue && issueCopy(source, account.issue)
+        const pending = switching !== null && switching.pending && switching.accountId === account.id
+        return (
+          <Stack key={account.id} gap="xs">
+            <Stack gap="none">
+              <Row justify="between" align="center" gap="xs">
+                <Box grow shrink minWidth={0}>
+                  <Row align="center" gap="xs" wrap>
+                    <Text size="xs" weight="medium" truncate>{name}</Text>
+                    {issue ? <Badge tone={issue.tone}>{issue.badge}</Badge> : null}
+                    {quotaAccountExpired(account) ? <Badge tone="warning">已过期</Badge> : null}
+                  </Row>
+                </Box>
+                {quotaControls?.scope && quotaControls.scope !== 'unresolved' && antigravitySwitchable(account) ? (
+                  <Row gap="xs" align="center">
+                    {pending ? <Spinner label="正在切换 Antigravity 账户" labelHidden /> : null}
+                    <Button key={`switch:${account.id}`} size="xs" variant="ghost" disabled={busy} tooltip="把这个账户设为当前工作区设备上 Pi Antigravity 的当前账户"
+                      onPress={() => void switchAntigravityAccount(account)}>
+                      {pending ? '切换中…' : '切换'}
+                    </Button>
+                  </Row>
+                ) : null}
+                <IconButton icon={open ? 'collapse' : 'expand'} label={`${open ? '收起' : '展开'}账户详情：${name}`}
+                  size="xs" variant="ghost" onPress={() => {
+                    const next = new Set(read(antigravityOpenAccounts))
+                    if (next.has(account.id)) next.delete(account.id)
+                    else next.add(account.id)
+                    set(antigravityOpenAccounts, next)
+                  }} />
+              </Row>
+              {antigravityQuotaSummary(account, exact, mode)}
+              <Text size="xs" muted>{quotaDataAge(account.observedAt, exact)}</Text>
+            </Stack>
+            {open ? (
+              <Stack gap="xs">
+                {quotaAccountIssue(source, account, exact, result.issue)}
+                {quotaPools(source, account, name, exact, mode)}
+              </Stack>
+            ) : null}
+            {switching?.failed && switching.accountId === account.id ? (
+              <Text size="xs" tone="warning">切换未完成，仍显示原账户与上次结果。请刷新以确认设备上的当前账户。</Text>
+            ) : null}
+          </Stack>
+        )
+      })}
+      {remaining > 0 && (
+        <Button size="xs" variant="ghost" onPress={() => set(quotaShowMore, { ...read(quotaShowMore), [source]: !read(quotaShowMore)[source] })}>
+          {shown.length === accounts.length ? '收起其余账户' : `展开其余 ${remaining} 个账户`}
+        </Button>
+      )}
+    </Stack>
+  )
+}
+
+function quotaSubline(slot: QuotaSlot, refreshing: boolean, exact: boolean): string {
+  const result = slot.result
+  const parts: string[] = []
+  if (result) {
+    const account = quotaSummaryAccount(result)
+    parts.push(quotaDataAge(account ? account.observedAt : result.observedAt, exact))
+    if (result.accounts.length > 1 && account) {
+      parts.push(clip(quotaAccountName(account, result.accounts.indexOf(account)), 24))
+    } else if (result.accounts[0]?.label) {
+      parts.push(clip(result.accounts[0].label, 24))
+    }
+  }
+  if (refreshing) parts.push('正在刷新…')
+  if (slot.problem && result) parts.push('刷新未成功，仍显示上次结果')
+  else if (slot.expired) parts.push('数据已过期')
+  return clip(parts.join(' · ') || '当前设备读取 · 额度按账户共享', 240)
+}
+
+/** The card header names the account this device reports as current, or says it is unconfirmed. */
+function antigravityActiveLine(result: LocalQuotaResult | null) {
+  if (!result) return null
+  const active = antigravityActive(result)
+  if (active.kind === 'known') {
+    const account = result.accounts.find((entry) => entry.active === true)
+    const needsLogin = account?.issue === 'auth_required' || account?.issue === 'expired'
+    const unverified = !needsLogin && (account?.observedAt == null || account.stale)
+    return (
+      <Box grow shrink minWidth={0}>
+        <Row gap="xs" align="center" wrap>
+          <Text size="xs" muted truncate>{`当前账户 ${clip(active.name, 40)}`}</Text>
+          {needsLogin ? <Badge tone="warning">登录已失效</Badge> : unverified ? <Badge tone="neutral">登录未验证</Badge> : null}
+        </Row>
+      </Box>
+    )
+  }
+  // Without a verified flag the order of the rows says nothing about which account is current.
+  return <Text size="xs" muted>{active.kind === 'none' ? '当前账户未识别' : '当前账户未确认'}</Text>
+}
+
+function quotaSourceCard(source: LocalQuotaSource, hasSession: boolean, mode: QuotaDisplay) {
+  const slot = read(quotaSlots)[source]
+  const refreshing = read(quotaRefreshing)[source]
+  const exact = read(exactNumbers)
+  const state = read(focus)
+  // The owning device is unknown, so a refresh here could only read this machine instead.
+  const unresolved = state?.kind === 'remote_unavailable'
+  const labels = quotaLabels[source]
+  const open = source === 'codex' && (read(quotaCodexOpen) ?? !hasSession)
+  const result = slot.result
+  const status = quotaStatus(source, slot)
+  const expired = slot.expired && status?.label !== '已过期'
+  const resultIssue = result?.issue ? issueCopy(source, result.issue) : null
+  const showSnapshotHelp = source === 'antigravity' && (slot.problem?.snapshotHelp || slot.expired || resultIssue?.snapshotHelp || result?.accounts.some((account) =>
+    quotaAccountExpired(account) || (account.issue !== null && issueCopy(source, account.issue).snapshotHelp) || (hasQuotaObservation(account) && account.pools.some((pool) =>
+      pool.windows.some((window) => window.resetsAt !== null && window.resetsAt <= Date.now())))))
+  const resultContent = result && (source === 'antigravity' || open) ? (
+    <Stack gap="xs">
+      {slot.problem && (
+        <Callout tone="warning" icon="warning" title="刷新未成功，仍显示上次结果">
+          <Text size="xs">{slot.problem.message}</Text>
+        </Callout>
+      )}
+      {resultIssue && <Text size="xs" tone={resultIssue.tone} muted={resultIssue.tone === 'neutral'}>{resultIssue.message}</Text>}
+      {source === 'antigravity' ? antigravityAccounts(result, exact, mode) : quotaAccounts(source, result, exact, mode)}
+      {showSnapshotHelp && snapshotHelp()}
+    </Stack>
+  ) : null
+  return (
+    <Box key={`quota:${source}`} padding="xs" radius="sm" background="card" border>
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs">
+          <Box grow shrink>
+            <Row gap="xs" align="center" wrap>
+              <Text size="xs" weight="semibold">{quotaSourceName[source]}</Text>
+              {state?.environmentId ? <Badge tone="accent">{clip(state.hostName, 24)}</Badge> : null}
+              {source === 'antigravity' ? antigravityActiveLine(result) : null}
+              {status ? <Badge tone={status.tone}>{status.label}</Badge> : null}
+              {expired ? <Badge tone="warning">已过期</Badge> : null}
+            </Row>
+          </Box>
+          <Row gap="xs" align="center">
+            {refreshing ? <Spinner key="activity" label={labels.active} labelHidden /> : null}
+            <IconButton key="refresh" icon="refresh" label={refreshing ? labels.active : labels.idle}
+              tooltip={unresolved ? '工作区设备未确认，请先刷新工作区' : labels.tip}
+              size="xs" variant="ghost" disabled={unresolved} onPress={() => void loadQuota(source, true)} />
+          </Row>
+        </Row>
+        {result === null && slot.phase === 'loading' ? <Skeleton shape="text" lines={2} label={labels.loading} /> : null}
+        {result === null && slot.phase === 'error' && slot.problem ? (
+          <Stack gap="xs">
+            <Text size="xs" tone={slot.problem.tone} muted={slot.problem.tone === 'neutral'}>{slot.problem.message}</Text>
+            {showSnapshotHelp ? snapshotHelp() : null}
+          </Stack>
+        ) : null}
+        {result && source === 'codex' ? (
+          <Collapsible title={clip(quotaHeadline(result, exact, mode), 200)} description={quotaSubline(slot, refreshing, exact)}
+            open={open} onChange={(next) => set(quotaCodexOpen, next)}>
+            {resultContent}
+          </Collapsible>
+        ) : resultContent}
+      </Stack>
+    </Box>
+  )
+}
+
+function quotaSection(hasSession: boolean) {
+  const slots = read(quotaSlots)
+  const exact = read(exactNumbers)
+  const mode = read(quotaDisplay)
+  const state = read(focus)
+  const open = read(quotaSectionOpen) ?? true
+  const paired = state !== null && (state.environmentId !== null || state.kind === 'remote_unavailable')
+  const named = state !== null && state.environmentId !== null
+  const note = named
+    ? `Codex 与 Antigravity 随工作区读取「${clip(state.hostName, 40)}」上的账户。切换 Antigravity 账户也会在该设备上执行。`
+    : '工作区设备未确认时，Codex 与 Antigravity 都不会改读本机账户。'
+  return (
+    <Collapsible title="模型额度（随工作区设备）" description={open ? undefined : quotaSectionSummary(slots, exact, mode)} open={open}
+      onChange={(next) => set(quotaSectionOpen, next)}>
+      {open && <Stack gap="xs">
+        {paired ? (
+          <Box padding="xs" radius="sm" background="muted">
+            <Text size="xs" muted>{note}</Text>
+          </Box>
+        ) : <Text size="xs" muted>在当前设备读取 Codex 与 Antigravity 账户额度，可能包含其他设备的消耗。</Text>}
+        <Switch label="显示剩余额度" checked={mode === 'remaining'}
+          onChange={(remaining) => set(quotaDisplay, remaining ? 'remaining' : 'used')} />
+        {quotaSourceCard('codex', hasSession, mode)}
+        {quotaSourceCard('antigravity', hasSession, mode)}
+      </Stack>}
+    </Collapsible>
   )
 }
 
@@ -1295,27 +1918,34 @@ function unavailable(state: FocusState) {
 }
 
 export default function Panel() {
-  if (read(confirmingWorkspace)) return <Skeleton shape="block" lines={3} label="重新确认工作区用量" />
   const status = read(phase)
   const state = read(focus)
   const currentHeld = visibleHeld()
+  const confirming = read(confirmingWorkspace)
+  const hasSession = state?.kind === 'single' || state?.kind === 'multiple'
+  // Local quota stays mounted through workspace rechecks; only the session region is replaced.
   return (
     <Stack gap="sm">
       {chrome(state)}
-      {status === 'loading' && !currentHeld ? (
+      {quotaSection(hasSession)}
+      {confirming ? <Skeleton shape="block" lines={3} label="重新确认工作区用量" /> : (
         <Stack gap="sm">
-          <Skeleton shape="block" lines={3} label="加载用量" />
-          <Skeleton shape="text" lines={3} label="加载轮次" />
+          {status === 'loading' && !currentHeld ? (
+            <Stack gap="sm">
+              <Skeleton shape="block" lines={3} label="加载用量" />
+              <Skeleton shape="text" lines={3} label="加载轮次" />
+            </Stack>
+          ) : null}
+          {status === 'unsupported' ? failure('暂不可用') : null}
+          {status === 'error' && !currentHeld ? failure('无法读取用量') : null}
+          {status === 'empty' ? (
+            <EmptyState icon="activity" title={state?.workspaceId || state?.workspaceName ? '当前工作区无活跃 Pi 会话' : '未聚焦工作区'}
+              description="切换到有 Pi 会话的工作区后将自动跟随会话用量；上方模型额度可随时查看。" />
+          ) : null}
+          {status === 'remote_unavailable' && state ? unavailable(state) : null}
+          {currentHeld ? ready(currentHeld) : null}
         </Stack>
-      ) : null}
-      {status === 'unsupported' ? failure('暂不可用') : null}
-      {status === 'error' && !currentHeld ? failure('无法读取用量') : null}
-      {status === 'empty' ? (
-        <EmptyState icon="activity" title={state?.workspaceId || state?.workspaceName ? '当前工作区无活跃 Pi 会话' : '未聚焦工作区'}
-          description="切换到有 Pi 会话的工作区后将自动跟随。" />
-      ) : null}
-      {status === 'remote_unavailable' && state ? unavailable(state) : null}
-      {currentHeld ? ready(currentHeld) : null}
+      )}
     </Stack>
   )
 }

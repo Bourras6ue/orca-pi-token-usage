@@ -229,7 +229,19 @@ const block = shape({ kind: oneOf('user', 'assistant', 'thinking', 'tool_call', 
 const agent = shape({ sessionId: id, title: id, lastPrompt, turnCount: nullable(count), updatedAt: time,
   state: oneOf('working', 'blocked', 'waiting', 'done'), stateStartedAt: number })
 const issue = shape({ code: oneOf(...Object.keys(MESSAGES)), message: identifier(1024), detail: optional(nullable(string(1024))) })
+const percent = nullable((value) => number(value) && value <= 100)
+const quotaIssue = nullable(oneOf('cli_unavailable', 'snapshot_missing', 'snapshot_invalid', 'refresh_unavailable',
+  'auth_required', 'expired', 'forbidden', 'unsupported', 'quota_unknown', 'unavailable'))
+const quotaWindow = shape({ durationMins: nullable(number), usedPercent: percent, remainingPercent: percent, resetsAt: time })
+const quotaPool = shape({ id, label: name, origin: nullable(oneOf('first_party', 'third_party')), windows: array(quotaWindow, 16) })
+const quotaAccount = shape({ id, label: name, displayName: optional(nullable(identifier(256))), active: optional(bool),
+  observedAt: time, stale: bool, issue: quotaIssue, pools: array(quotaPool, 32) })
+const quotaSource = oneOf('codex', 'antigravity')
+const quotaResult = shape({ version: oneOf(1), source: quotaSource, observedAt: time, stale: bool,
+  issue: quotaIssue, accounts: array(quotaAccount, 64) })
 const validators = {
+  'piTokens.localQuota': quotaResult,
+  'piTokens.switchAntigravityAccount': quotaResult,
   'piTokens.focus': shape({ version, environmentId: nullable(environmentId), hostName: id,
     workspaceId: nullable(identifier(4096)), workspaceName: nullable(identifier(1024)),
     kind: oneOf('single', 'multiple', 'none', 'remote_unavailable'), activeSessions: array(agent), issue: nullable(issue) }),
@@ -243,9 +255,19 @@ const validators = {
 function unpack(method, input, envelope) {
   const value = envelope?.result
   if (envelope?.name !== method || envelope?.pluginKey !== PLUGIN) throw new RemoteError('remote_error')
-  if (typeof value?.version === 'number' && value.version !== VERSION) throw new RemoteError('remote_plugin_outdated')
+  const switchAccount = method === 'piTokens.switchAntigravityAccount'
+  if (typeof value?.version === 'number' && value.version !== (method === 'piTokens.localQuota' || switchAccount ? 1 : VERSION)) throw new RemoteError('remote_plugin_outdated')
   if (!validators[method](value)) throw new RemoteError('remote_error')
   if (Buffer.byteLength(JSON.stringify(value)) > RESPONSE_BYTES) throw new UsageError('too_large')
+  if (method === 'piTokens.localQuota') {
+    // A device may answer only for the source that was asked: never show one source's figures as another's.
+    if (value.source !== input.source) throw new RemoteError('remote_error')
+    return value
+  }
+  if (switchAccount) {
+    if (value.source !== 'antigravity' || value.accounts.filter((account) => account.active === true).length !== 1) throw new RemoteError('remote_error')
+    return value
+  }
   if (method === 'piTokens.focus') {
     const { kind, activeSessions, issue } = value
     const valid = kind === 'remote_unavailable' ? issue !== null && activeSessions.length === 0 :
@@ -346,7 +368,8 @@ export function createOrcaRemote({ run = runCli, now = Date.now } = {}) {
       const paired = await environments(options, epoch)
       if (!paired.has(id)) throw new RemoteError('remote_unresolved')
       if (recent(offline, id)) throw new RemoteError('remote_offline')
-      const timeout = method === 'piTokens.focus' ? 8000 : 25_000
+      const timeout = method === 'piTokens.focus' ? 8000 : method === 'piTokens.switchAntigravityAccount' ||
+        (method === 'piTokens.localQuota' && input.forceRefresh) ? 90_000 : 25_000
       try {
         const envelope = await run(['plugin', 'dev', 'request', PLUGIN, method, '--environment', id,
           '--data', JSON.stringify(input), '--timeout-ms', String(timeout), '--json'], { ...options, timeout: timeout + 2000 })

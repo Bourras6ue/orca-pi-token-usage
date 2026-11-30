@@ -40,6 +40,17 @@ export async function withFixture(files, use) {
   }
 }
 
+export async function withTestEnv(key, value, use) {
+  const previous = process.env[key]
+  process.env[key] = value
+  try {
+    return await use()
+  } finally {
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  }
+}
+
 export async function withOrcaChatRecords(dir, records, use) {
   const sqlite = process.getBuiltinModule?.('node:sqlite')
   if (!sqlite) return // The plugin treats this SQLite module as optional on older Node versions.
@@ -58,14 +69,12 @@ export async function withOrcaChatRecords(dir, records, use) {
   } finally {
     db.close()
   }
-  const old = process.env.ORCA_USER_DATA_PATH
-  process.env.ORCA_USER_DATA_PATH = dir
-  try {
-    await use()
-  } finally {
-    if (old === undefined) delete process.env.ORCA_USER_DATA_PATH
-    else process.env.ORCA_USER_DATA_PATH = old
-  }
+  return withTestEnv('ORCA_USER_DATA_PATH', dir, use)
+}
+
+/** One file inside an existing fixture directory, for a mock that reads its mode per call. */
+export async function writeFixtureFile(dir, name, content) {
+  return writeFile(join(dir, name), content)
 }
 
 export async function withMockOrca(script, use) {

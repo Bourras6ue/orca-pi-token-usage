@@ -1,1 +1,1 @@
-export function readOrcaChatTitles(workspaceId: string | null, sessionIds: ReadonlySet<string>): ReadonlyMap<string, string>
+export function readOrcaChatTitles(workspaceIds: string | readonly string[] | null, sessionIds: ReadonlySet<string>): ReadonlyMap<string, string>

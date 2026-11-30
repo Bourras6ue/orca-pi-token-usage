@@ -1,6 +1,8 @@
-import type { ContentResponse, FocusIssue, FocusQuery, FocusState, Report, RequestPage, UsageQuery } from '../protocol'
+import type { ContentResponse, FocusIssue, FocusQuery, FocusState, LocalQuotaQuery, LocalQuotaResult, Report, RequestPage, UsageQuery } from '../protocol'
 
 type RemoteMethods = {
+  'piTokens.localQuota': { input: LocalQuotaQuery; output: LocalQuotaResult }
+  'piTokens.switchAntigravityAccount': { input: { accountId: string }; output: LocalQuotaResult }
   'piTokens.focus': { input: FocusQuery; output: FocusState }
   'piTokens.report': { input: UsageQuery; output: Report }
   'piTokens.requests': { input: UsageQuery & { turnId: string; snapshot: string }; output: RequestPage }

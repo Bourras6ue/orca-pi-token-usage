@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pi-token-usage",
   "name": "Pi Token 用量",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "跟随当前 Orca 工作区（支持本机与已配对远端服务器）展示 Pi 会话总用量、活跃模型汇总、每轮与逐请求明细及折叠原文。",
   "author": {
     "name": "Bourras6ue",
@@ -41,6 +41,15 @@
         "description": "跨机访问已配对远端服务器时使用的 Orca CLI 可执行文件路径。留空自动推导同安装包 CLI。",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "codexSystemProxy",
+        "title": "Codex 额度读取的系统代理",
+        "description": "默认沿用 Codex CLI 配置。关闭系统代理后，由 CLI 使用环境代理或直接连接；仅在符合本机网络要求时选用。",
+        "type": "string",
+        "enum": ["inherit", "enable", "disable"],
+        "enumLabels": ["沿用 Codex 配置", "强制使用系统代理", "不使用系统代理"],
+        "default": "inherit"
       }
     ]
   },
