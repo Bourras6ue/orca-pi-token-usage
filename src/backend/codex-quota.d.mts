@@ -24,14 +24,37 @@ export interface CodexQuotaReaderOptions {
   cacheTtlMs?: number
   /** Bound on one CLI read, including process start. */
   timeoutMs?: number
-  /** CLI executable; defaults to `codex` on PATH. */
+  /**
+   * CLI executable; defaults to `codex` on PATH. The default entry point is resolved on every
+   * start (`resolve`), which on Windows turns the npm `codex.cmd`/`codex.ps1` shim into the native
+   * executable it would run. A command passed here is started exactly as given.
+   */
   command?: string
   /** CLI arguments; defaults to `['app-server']`. */
   args?: string[]
   /** Base environment for the child process; API-key credentials are removed. */
   env?: CredentialEnv
+  /** Executable resolution for the default entry point; defaults to the native Windows lookup. */
+  resolve?: (options: { command: string; env: CredentialEnv | undefined }) => string
   transport?: (launch: CodexQuotaLaunch) => CodexQuotaConnection
 }
+
+/**
+ * Resolves the executable to start for a Codex CLI command and returns an absolute path.
+ *
+ * Windows npm installs `codex.cmd`, `codex.ps1` and a POSIX shim, none of which can be started
+ * without a shell, so the native `codex.exe` of the platform package (`@openai/codex-win32-x64` or
+ * `-arm64`) is looked up through PATH entries and the npm global prefixes that hold
+ * `@openai/codex`. Only a file path is chosen: no shell is involved, and PATH order decides when
+ * several installs exist. Any other platform returns `command` untouched.
+ */
+export function resolveCodexCommand(options?: {
+  command?: string
+  platform?: string
+  arch?: string
+  env?: CredentialEnv
+  available?: (file: string) => boolean
+}): string
 
 /**
  * `inherit` (default) leaves the CLI's own ~/.codex/config.toml routing untouched; `enable` and

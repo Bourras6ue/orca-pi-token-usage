@@ -405,38 +405,60 @@ test('invalidates the snapshot on replacement even with identical bytes and mtim
   })
 })
 
-test('refuses appends and replacements during a page read', async () => {
-  for (const mutate of [
-    (path, entry) => appendFile(path, entry),
-    async (path, entry) => {
-      await writeFile(`${path}.replacement`, jsonl(header) + entry)
-      await rename(`${path}.replacement`, path)
-    },
-  ]) {
-    const user = message('u1', null, 'user')
-    const answer = message('a1', 'u1', 'assistant', { usage: zero })
-    await withSession(jsonl(header, user, answer), async (run, path) => {
-      const report = await run({ action: 'report' })
-      let changed = false
+test('refuses appends during a page read', async () => {
+  const user = message('u1', null, 'user')
+  const answer = message('a1', 'u1', 'assistant', { usage: zero })
+  await withSession(jsonl(header, user, answer), async (run, path) => {
+    const report = await run({ action: 'report' })
+    let changed = false
+    await observeFiles((_path, handle) => {
+      const read = handle.read.bind(handle)
+      handle.read = async (buffer, offset, length, position) => {
+        const result = await read(buffer, offset, length, position)
+        if (position === 0 && length > 128 && !changed) {
+          changed = true
+          await appendFile(path, jsonl(message('new-root', null, 'user')))
+        }
+        return result
+      }
+    }, async () => {
+      await assert.rejects(run({
+        action: 'requests', turnId: report.turns[0].id, snapshot: report.snapshot,
+      }), { code: 'stale_snapshot' })
+    })
+    assert.equal(changed, true)
+    assert.equal((await run({ action: 'report' })).turns[0].id, 'user:new-root')
+  })
+})
+
+test('detects a replacement during a page read without renaming an open file', async () => {
+  const user = message('u1', null, 'user')
+  const answer = message('a1', 'u1', 'assistant', { usage: zero })
+  await withSession(jsonl(header, user, answer), async (run, path) => {
+    const report = await run({ action: 'report' })
+    const replacement = `${path}.replacement`
+    await writeFile(replacement, jsonl(header, user, answer))
+    let changed = false
+    const original = fs.lstat
+    fs.lstat = (target, ...args) => original(target === path && changed ? replacement : target, ...args)
+    syncBuiltinESMExports()
+    try {
       await observeFiles((_path, handle) => {
         const read = handle.read.bind(handle)
         handle.read = async (buffer, offset, length, position) => {
           const result = await read(buffer, offset, length, position)
-          if (position === 0 && length > 128 && !changed) {
-            changed = true
-            await mutate(path, jsonl(message('new-root', null, 'user')))
-          }
+          if (position === 0 && length > 128 && !changed) changed = true
           return result
         }
       }, async () => {
-        await assert.rejects(run({
-          action: 'requests', turnId: report.turns[0].id, snapshot: report.snapshot,
-        }), { code: 'stale_snapshot' })
+        await assert.rejects(run({ action: 'requests', turnId: report.turns[0].id, snapshot: report.snapshot }), { code: 'stale_snapshot' })
       })
       assert.equal(changed, true)
-      assert.equal((await run({ action: 'report' })).turns[0].id, 'user:new-root')
-    })
-  }
+    } finally {
+      fs.lstat = original
+      syncBuiltinESMExports()
+    }
+  })
 })
 
 test('never opens ordinary JSONL logs or scans unrelated directories', async () => {

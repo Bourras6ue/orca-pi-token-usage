@@ -138,7 +138,7 @@ export function issueCopy(source: LocalQuotaSource, issue: LocalQuotaIssue | nul
   switch (issue) {
     case 'cli_unavailable':
       return snapshot
-        ? { badge: '未装 CLI', tone: 'neutral', message: '缺少读取快照所需的运行环境，请检查该设备的运行环境后点「重读快照」。' }
+        ? { badge: '未装 CLI', tone: 'neutral', message: '未找到官方 agy CLI。请在该设备安装并登录后，再点右上角刷新。' }
         : { badge: '未装 CLI', tone: 'neutral', message: '未找到可执行的 codex CLI。安装并确认该设备终端可运行后点右上角刷新。' }
     case 'snapshot_missing':
       return snapshot
@@ -168,13 +168,13 @@ export function issueCopy(source: LocalQuotaSource, issue: LocalQuotaIssue | nul
       return {
         badge: '数值未知', tone: 'neutral',
         message: snapshot
-          ? '快照中没有可用的已用/剩余百分比（显示 — ，不计为 0%）。'
+          ? 'agy 没有返回可用额度（不计为 0%）。'
           : '已识别账户，但源端没有可用的已用/剩余百分比（显示 — ，不计为 0%）。',
         snapshotHelp: snapshot
       }
     case 'unavailable':
       return snapshot
-        ? { badge: '暂不可用', tone: 'warning', message: '暂时无法读取 Antigravity 额度，请稍后点刷新重试。' }
+        ? { badge: '暂不可用', tone: 'warning', message: '暂时无法读取 Antigravity 额度。请确认该设备 agy 已登录且能联网，再点右上角刷新。' }
         : { badge: '暂不可用', tone: 'warning', message: '暂时无法获取 Codex 额度，请稍后点右上角刷新重试。' }
     default:
       return { badge: '无数据', tone: 'neutral', message: '该来源暂未返回账户数据（无可用数据，不计为 0%）。' }

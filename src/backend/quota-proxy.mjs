@@ -1,7 +1,7 @@
 import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /** Device-local file that names the proxy the quota subprocesses have to use. */
 export const QUOTA_PROXY_FILE = 'orca-model-quota-proxy.json'
@@ -55,9 +55,14 @@ async function readText(file) {
   try {
     handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK)
   } catch (error) {
-    // Absent is the documented default; every other open failure means a broken configuration.
-    if (error?.code === 'ENOENT') return null
-    throw new QuotaProxyConfigError('file')
+    if (error?.code !== 'ENOENT') throw new QuotaProxyConfigError('file')
+    // Windows also reports ENOENT when the configuration's parent is a file.
+    const parent = await stat(dirname(file)).catch((parentError) => {
+      if (parentError?.code === 'ENOENT') return null
+      throw new QuotaProxyConfigError('file')
+    })
+    if (parent && !parent.isDirectory()) throw new QuotaProxyConfigError('file')
+    return null
   }
   try {
     const stats = await handle.stat()

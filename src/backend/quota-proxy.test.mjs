@@ -17,6 +17,7 @@ async function device(files, use) {
 test('reports no device proxy when the file is absent', async () => {
   await device({}, async (directory) => {
     assert.equal(await readQuotaProxyEnv(directory), null)
+    assert.equal(await readQuotaProxyEnv(join(directory, 'missing-agent-directory')), null)
   })
 })
 
@@ -98,10 +99,10 @@ test('treats a device path that is not a directory as a broken configuration', a
 })
 
 test('resolves the device directory from PI_CODING_AGENT_DIR, else the Pi default', async () => {
-  await withTestEnv('PI_CODING_AGENT_DIR', '/synthetic/pi-agent', async () => {
-    assert.equal(quotaProxyDirectory(), '/synthetic/pi-agent')
-    assert.equal(quotaProxyPath(), join('/synthetic/pi-agent', QUOTA_PROXY_FILE))
-  })
+  await withFixture({}, async (directory) => withTestEnv('PI_CODING_AGENT_DIR', directory, async () => {
+    assert.equal(quotaProxyDirectory(), directory)
+    assert.equal(quotaProxyPath(), join(directory, QUOTA_PROXY_FILE))
+  }))
   await withTestEnv('PI_CODING_AGENT_DIR', '  ', async () => {
     assert.match(quotaProxyDirectory(), /[/\\]\.pi[/\\]agent$/u)
   })

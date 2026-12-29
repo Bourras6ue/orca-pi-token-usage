@@ -369,7 +369,8 @@ export function createOrcaRemote({ run = runCli, now = Date.now } = {}) {
       if (!paired.has(id)) throw new RemoteError('remote_unresolved')
       if (recent(offline, id)) throw new RemoteError('remote_offline')
       const timeout = method === 'piTokens.focus' ? 8000 : method === 'piTokens.switchAntigravityAccount' ||
-        (method === 'piTokens.localQuota' && input.forceRefresh) ? 90_000 : 25_000
+        (method === 'piTokens.localQuota' && input.forceRefresh) ? 90_000 :
+        (method === 'piTokens.localQuota' && input.source === 'antigravity') ? 35_000 : 25_000
       try {
         const envelope = await run(['plugin', 'dev', 'request', PLUGIN, method, '--environment', id,
           '--data', JSON.stringify(input), '--timeout-ms', String(timeout), '--json'], { ...options, timeout: timeout + 2000 })

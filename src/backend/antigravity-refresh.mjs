@@ -37,7 +37,7 @@ export function parseMacProxy(text) {
   return env
 }
 
-async function applySystemProxy(env, signal) {
+export async function applySystemProxy(env, signal) {
   if (process.platform !== 'darwin' || Object.entries(env).some(([key, value]) =>
     /^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|ANTIGRAVITY_PROXY)$/iu.test(key) && value?.trim())) return
   const { stdout } = await readSystemProxy('/usr/sbin/scutil', ['--proxy'], { signal, timeout: 2000, maxBuffer: 65536 })
@@ -146,9 +146,9 @@ export async function switchLocalAntigravityAccount(agentDir, id, signal) {
 export function createAntigravityRefresher() {
   let active
 
-  async function run({ agentDir, signal }) {
+  async function run(agentDir, signal) {
     const script = await findCompanion(agentDir)
-    signal?.throwIfAborted()
+    signal.throwIfAborted()
     if (!script) return 'refresh_unavailable'
 
     // No shell or focused workspace inputs. Only the exit code crosses back.
@@ -158,10 +158,10 @@ export function createAntigravityRefresher() {
     } catch {
       // A device proxy file that cannot be used is a configuration failure to show, not a reason
       // to reach the quota endpoint through an inherited or direct route.
-      signal?.throwIfAborted()
+      signal.throwIfAborted()
       return 'unavailable'
     }
-    signal?.throwIfAborted()
+    signal.throwIfAborted()
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['--use-env-proxy', script], {
         cwd: agentDir, env, stdio: 'ignore', shell: false, windowsHide: true,
@@ -169,12 +169,12 @@ export function createAntigravityRefresher() {
       let timedOut = false
       const stop = () => child.kill('SIGKILL')
       const timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
-      signal?.addEventListener('abort', stop, { once: true })
-      if (signal?.aborted) stop()
+      signal.addEventListener('abort', stop, { once: true })
+      if (signal.aborted) stop()
       const finish = (issue) => {
         clearTimeout(timer)
-        signal?.removeEventListener('abort', stop)
-        if (signal?.aborted) reject(signal.reason)
+        signal.removeEventListener('abort', stop)
+        if (signal.aborted) reject(signal.reason)
         else resolve(issue)
       }
       child.once('error', () => finish('unavailable'))
@@ -183,9 +183,55 @@ export function createAntigravityRefresher() {
   }
 
   return async (request) => {
-    request.signal?.throwIfAborted()
-    // All panels in this worker share the same local Pi profile and one active refresh.
-    if (!active) active = run(request).finally(() => { active = undefined })
-    return active
+    const signal = request?.signal
+    signal?.throwIfAborted()
+    const agentDir = request.agentDir
+    // All active callers in this worker share one live refresh; an aborted run detaches as soon as
+    // its last waiter leaves so a returning switch never inherits a cancelled request.
+    if (!active || active.agentDir !== agentDir || active.controller.signal.aborted) {
+      const controller = new AbortController()
+      const entry = { agentDir, controller, waiters: 0, promise: null }
+      entry.promise = run(agentDir, controller.signal).finally(() => {
+        if (active === entry) active = undefined
+      })
+      entry.promise.catch(() => {})
+      active = entry
+    }
+    const current = active
+    current.waiters += 1
+    if (!signal) {
+      try {
+        return await current.promise
+      } finally {
+        current.waiters -= 1
+      }
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const release = () => {
+        if (settled) return false
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        current.waiters -= 1
+        return true
+      }
+      const onAbort = () => {
+        if (!release()) return
+        if (current.waiters === 0) {
+          if (active === current) active = undefined
+          current.controller.abort(signal.reason)
+        }
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      current.promise.then(
+        (value) => { if (release()) resolve(value) },
+        (error) => { if (release()) reject(error) },
+      )
+    })
   }
 }

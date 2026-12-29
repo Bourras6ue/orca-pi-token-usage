@@ -249,7 +249,7 @@ test('validates paired quota replies and never accepts one source as another', a
   // A refresh keeps the long timeout this read needs.
   envelopeResult = envelope('piTokens.localQuota', figures('codex'))
   await remote.request('paired', 'piTokens.localQuota', { source: 'codex', forceRefresh: true })
-  assert.deepEqual(timeouts.slice(-2), ['25000', '90000'])
+  assert.deepEqual(timeouts.slice(-2), ['35000', '90000'])
 })
 
 test('execFile sends JSON as one argument, sanitizes routing env, unwraps two results and decodes nonzero CLI errors',

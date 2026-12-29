@@ -15,6 +15,8 @@ export function companionNetworkEnv(agentDir: string, options?: {
   signal?: AbortSignal
 }): Promise<Record<string, string | undefined>>
 
+export function applySystemProxy(env: Record<string, string | undefined>, signal?: AbortSignal): Promise<void>
+
 export function createAntigravityRefresher(): (request: {
   agentDir: string
   signal?: AbortSignal

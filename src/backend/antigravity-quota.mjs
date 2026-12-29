@@ -1,7 +1,7 @@
 import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /** Written by the Pi Antigravity plugin; this module only ever reads it. */
 export const SNAPSHOT_FILE = 'antigravity-quota-v1.json'
@@ -178,15 +178,30 @@ function parseSnapshot(text) {
   }
 }
 
+/**
+ * Windows reports a path under a regular file as ENOENT where POSIX reports ENOTDIR, so an ENOENT
+ * alone cannot say whether a snapshot was never written or cannot exist at all.
+ */
+async function parentIsNotDirectory(dir) {
+  try {
+    return !(await stat(dir)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 async function readSnapshotText(file) {
   let handle
   try {
     handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK)
   } catch (error) {
-    if (error?.code === 'ENOENT') return null
-    // ENOTDIR means the agent directory is not a directory, which is not "no snapshot".
-    if (error?.code === 'ENOTDIR') throw new SnapshotError('snapshot_invalid')
-    throw error
+    if (error?.code === 'ENOENT') {
+      if (!(await parentIsNotDirectory(dirname(file)))) return null
+    } else if (error?.code !== 'ENOTDIR') {
+      throw error
+    }
+    // The agent directory is a file or the path runs through one: that is not "no snapshot".
+    throw new SnapshotError('snapshot_invalid')
   }
   try {
     const stats = await handle.stat()
@@ -371,7 +386,7 @@ export function createAntigravityQuotaReader(options = {}) {
       try {
         refreshIssue = await refresh({ agentDir, signal })
       } catch (error) {
-        if (error?.name === 'AbortError') throw error
+        if (signal?.aborted || error?.name === 'AbortError') throw error
         refreshIssue = 'unavailable'
       }
       signal?.throwIfAborted?.()
@@ -381,7 +396,7 @@ export function createAntigravityQuotaReader(options = {}) {
     try {
       text = await readFile(file)
     } catch (error) {
-      if (error?.name === 'AbortError') throw error
+      if (signal?.aborted || error?.name === 'AbortError') throw error
       outcome = { ok: false, reason: error instanceof SnapshotError ? error.reason : 'unavailable' }
     }
     signal?.throwIfAborted?.()

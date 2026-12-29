@@ -15,3 +15,4 @@ export function withOrcaChatRecords(dir: string, records: OrcaChatRecord[], use:
 export function withMockOrca(script: string, use: (path: string, dir: string) => Promise<void>): Promise<void>
 /** One file inside an existing fixture directory, for a mock that reads its mode per call. */
 export function writeFixtureFile(dir: string, name: string, content: string): Promise<void>
+export function waitForFixtureFile(dir: string, name: string, timeoutMs?: number): Promise<string>

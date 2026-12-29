@@ -179,7 +179,7 @@ export interface UsageQuery {
   snapshot?: string
 }
 
-/** Quotas are read per device: on this panel's device for a local workspace, on the owning device when paired. */
+/** Codex follows the workspace device; Antigravity queries the local agy account only. */
 export type LocalQuotaSource = 'codex' | 'antigravity'
 export type LocalQuotaIssue =
   | 'cli_unavailable'

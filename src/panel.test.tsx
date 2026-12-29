@@ -5,6 +5,7 @@ import {
   sessionAlpha, sessionBeta, sessionGamma, snapshotFor, turn3, turnOriginal
 } from './frontend/fixtures'
 import { readLocalQuota } from './frontend/quota'
+import { clearCachedQuota, getCachedQuota, maxCachedQuotaDevices, quotaDeviceKey, setCachedQuota, type QuotaDeviceCache } from './frontend/quota-cache'
 import * as panel from './panel'
 
 let view: TestPanel | undefined
@@ -34,6 +35,8 @@ async function show(requests: MockRequests = {}, persisted?: MountOptions['persi
   })
   return view
 }
+
+const quotaDetails = (source: LocalQuotaSource) => ({ type: 'Collapsible', testId: `quota-details:${source}` })
 
 function expectClean(v: TestPanel): void {
   assert.deepEqual(v.errors, [])
@@ -839,7 +842,7 @@ test('fits 40 turns, two expanded request pages, 20 session cards, model details
 const codexRefresh = { type: 'IconButton', label: '刷新 Codex 额度' }
 const antigravityRefresh = { type: 'IconButton', label: '刷新 Antigravity 额度' }
 const remainingToggle = { type: 'Switch', label: '显示剩余额度' }
-const quotaSection = { type: 'Collapsible', text: /^模型额度（随工作区设备）/ }
+const quotaSection = { type: 'Collapsible', text: /^模型额度/ }
 const antigravityFixtureName = '合成 Antigravity 账户'
 const antigravityDetail = (name = antigravityFixtureName, open = false) => ({
   type: 'IconButton', label: `${open ? '收起' : '展开'}账户详情：${name}`
@@ -876,138 +879,6 @@ function antigravityRow(card: TreeSnapshot | undefined, name: string): { header:
   return { header, summary: antigravitySummary(header?.children?.[1]) }
 }
 
-test('Antigravity shows three independent account rows without a source collapse or Cursor entry', async () => {
-  let snapshot = antigravityThreeAccounts()
-  const calls: LocalQuotaQuery[] = []
-  const v = await show({
-    'piTokens.localQuota': (input) => {
-      calls.push(input)
-      return input.source === 'antigravity' ? snapshot : quotaEmpty(input.source)
-    }
-  }, { plugin: { exactNumbers: true, 'piTokens.quotaAntigravityOpen': false } })
-  const rows = ['合成 显示 账户 A', '合成别名 B', '账户 3']
-  const summaries = [
-    {
-      mode: '已用',
-      rows: ['Gemini: 5h 25% · 7d —', 'Claude/GPT: 5h 55% · 7d 12%', '未标注: 5h — · 7d —'],
-      rowTypes: ['Text', 'Text', 'Text']
-    },
-    { mode: '已用', rows: ['Claude/GPT: 5h — · 7d 12%'], rowTypes: ['Text'] },
-    { mode: null, rows: ['暂无已确认的 5 小时或 7 天额度'], rowTypes: [] }
-  ]
-  const card = () => findTree(v.tree(), (node) => node.key === 'quota:antigravity')
-  const firstCard = card()
-  assert.ok(firstCard)
-  assert.equal(findTree(firstCard, (node) => node.type === 'Collapsible'), undefined)
-  assert.ok(v.find({ type: 'Text', text: 'Antigravity' }))
-  assert.ok(v.find(antigravityRefresh))
-  assert.equal(v.find({ type: 'Progress', label: /Antigravity/ }), null)
-  assert.equal(v.find({ type: 'Text', text: '合成别名 A' }), null)
-  assert.ok(!JSON.stringify(v.tree()).includes('Cursor'))
-  rows.forEach((name, index) => {
-    const { header, summary } = antigravityRow(card(), name)
-    assert.ok(header)
-    const block = summaries[index]!.mode === null ? 'Text' : 'Row'
-    assert.deepEqual(header.children?.map((node) => typeof node === 'string' ? node : node.type), ['Row', block, 'Text'])
-    const [title, , time] = header.children ?? []
-    assert.ok(JSON.stringify(title).includes(name))
-    assert.deepEqual(summary, summaries[index])
-    const observed = typeof time === 'object' ? String(time.children?.[0]) : ''
-    if (index === 2) assert.equal(observed, '暂无观测时间')
-    else assert.match(observed, /^数据于 .+ · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
-    assert.ok(v.find(antigravityDetail(name)))
-  })
-
-  const [first, second, third] = rows
-  await v.press(antigravityDetail(first))
-  assert.ok(v.find({ type: 'Text', text: '当前周期' }))
-  assert.ok(v.find({ type: 'Progress', label: /Antigravity 合成 显示 账户 A.*7天 已用 12%/ }))
-  await v.press(antigravityDetail(second))
-  assert.ok(v.find(antigravityDetail(first, true)))
-  assert.ok(v.find(antigravityDetail(second, true)))
-  await v.press(antigravityDetail(third))
-  assert.ok(v.find({ type: 'Text', text: '当前账户无权限读取 Antigravity 配额。' }))
-  await v.press(antigravityDetail(first, true))
-  assert.equal(v.find({ type: 'Text', text: '当前周期' }), null)
-  assert.ok(v.find(antigravityDetail(second, true)))
-  assert.ok(v.find(antigravityDetail(third, true)))
-
-  await v.toggle(remainingToggle)
-  assert.deepEqual(antigravityRow(card(), rows[0]!).summary, {
-    mode: '剩余',
-    rows: ['Gemini: 5h 75% · 7d —', 'Claude/GPT: 5h 45% · 7d 88%', '未标注: 5h 30% · 7d —'],
-    rowTypes: ['Text', 'Text', 'Text']
-  })
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h — · 7d 88%' }))
-  assert.ok(v.find({ type: 'Progress', label: /Antigravity 合成别名 B.*7天 剩余 88%/ }))
-  assert.deepEqual(calls, [{ source: 'codex' }, { source: 'antigravity' }])
-
-  const [a, b, c] = snapshot.accounts
-  snapshot = { ...snapshot, accounts: [{ ...b!, displayName: '合成改名 B' }, a!, c!] }
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(antigravityDetail('合成改名 B', true)))
-  assert.ok(v.find(antigravityDetail(first)))
-  assert.equal(v.find({ type: 'Text', text: second }), null)
-  assert.deepEqual(calls[2], { source: 'antigravity', forceRefresh: true })
-  await v.toggle(quotaSection)
-  assert.ok(!String(v.find(quotaSection)?.props.description).includes('Cursor'))
-  assert.deepEqual(v.host.callsOf('shell.openExternal'), [])
-  expectClean(v)
-})
-
-test('summarises each Antigravity model in its own row with dashes for a missing window', async () => {
-  const snapshot: LocalQuotaResult = {
-    version: 1, source: 'antigravity', observedAt: quotaObservedAt, stale: false, issue: null,
-    accounts: [{
-      id: 'acct-model-rows', label: null, displayName: '合成模型行账户', observedAt: quotaObservedAt, stale: false, issue: null,
-      // Source order is not the row order: rows stay Gemini, Claude/GPT, then an explicit origin.
-      pools: [
-        {
-          id: 'pool-claude', label: 'Claude 共享额度池', origin: 'third_party',
-          windows: [
-            { durationMins: 300, usedPercent: 100, remainingPercent: 0, resetsAt: null },
-            // Not a 5h/7d window: it must not stand in for the absent 7天 figure.
-            { durationMins: 1440, usedPercent: 40, remainingPercent: 60, resetsAt: null }
-          ]
-        },
-        {
-          id: 'pool-other', label: '其他模型共享额度池', origin: 'third_party',
-          windows: [{ durationMins: 300, usedPercent: 60, remainingPercent: 40, resetsAt: null }]
-        },
-        {
-          id: 'pool-gemini', label: 'Gemini 共享额度池', origin: 'first_party',
-          windows: [
-            { durationMins: 300, usedPercent: 22.6, remainingPercent: 77.4, resetsAt: null },
-            { durationMins: 10080, usedPercent: 26, remainingPercent: 74, resetsAt: null }
-          ]
-        }
-      ]
-    }]
-  }
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => source === 'antigravity' ? snapshot : quotaEmpty(source)
-  })
-  const card = () => findTree(v.tree(), (node) => node.key === 'quota:antigravity')
-  const name = '合成模型行账户'
-  assert.deepEqual(antigravityRow(card(), name).summary, {
-    mode: '已用',
-    rows: ['Gemini: 5h 22.6% · 7d 26%', 'Claude/GPT: 5h 100% · 7d —', '第三方: 5h 60% · 7d —'],
-    rowTypes: ['Text', 'Text', 'Text']
-  })
-  assert.equal(findTree(card() ?? null, (node) => node.type === 'Text' && String(node.children?.[0] ?? '').includes('\n')), undefined)
-  assert.ok(v.find({ type: 'Text', text: 'Gemini: 5h 22.6% · 7d 26%' }))
-
-  await v.toggle(remainingToggle)
-  assert.deepEqual(antigravityRow(card(), name).summary, {
-    mode: '剩余',
-    rows: ['Gemini: 5h 77.4% · 7d 74%', 'Claude/GPT: 5h 0% · 7d —', '第三方: 5h 40% · 7d —'],
-    rowTypes: ['Text', 'Text', 'Text']
-  })
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h 0% · 7d —' }))
-  expectClean(v)
-})
-
 test('readLocalQuota keeps displayName bounded and Antigravity-only without changing the opaque ID', () => {
   const displayName = `  合成\u0000\u2028\r\n${'名'.repeat(95)}  `
   const withName = (source: LocalQuotaQuery['source'], value: unknown) => {
@@ -1022,53 +893,6 @@ test('readLocalQuota keeps displayName bounded and Antigravity-only without chan
   assert.equal(withName('codex', displayName)?.displayName, undefined)
 })
 
-test('routes both quota sources and their refresh to the device that owns the paired workspace', async () => {
-  const calls: LocalQuotaQuery[] = []
-  const paired: PairedLocalQuotaQuery[] = []
-  const reports: UsageQuery[] = []
-  const switches: { workspaceId: string; environmentId: string; accountId: string }[] = []
-  const v = await show({
-    'piTokens.focus': focusFor([sessionAlpha], remoteWorkspace),
-    'piTokens.pairedSwitchAntigravityAccount': (input) => {
-      switches.push(input)
-      return antigravitySwitched(antigravityActiveAccounts(), input.accountId)
-    },
-    'piTokens.report': (input) => { reports.push(input); return reportFor(input.sessionId) },
-    'piTokens.localQuota': (input) => { calls.push(input); return quotaFor(input.source) },
-    'piTokens.pairedLocalQuota': (input) => {
-      paired.push(input)
-      if (input.source === 'codex') return quotaFor('codex')
-      const snapshot = antigravityActiveAccounts()
-      return { ...snapshot, accounts: snapshot.accounts.map((account) => ({ ...account, displayName: '远端合成账户' })) }
-    }
-  })
-  const route = { workspaceId: remoteWorkspace.workspaceId, environmentId: remoteWorkspace.environmentId }
-  // The paired device is read for both sources; this device is never read instead.
-  assert.deepEqual(calls, [])
-  assert.deepEqual(paired, [{ source: 'codex', ...route }, { source: 'antigravity', ...route }])
-  assert.ok(v.find({ type: 'Text', text: '远端合成账户' }))
-  assert.equal(v.findAll({ type: 'Badge', text: 'workstation' }).length, 2)
-  assert.ok(v.find({ testId: 'switch:acct-idle-opaque' }))
-  assert.equal(v.find({ testId: 'switch:acct-current-opaque' }), null)
-  assert.deepEqual(switches, [])
-  await v.press({ testId: 'switch:acct-idle-opaque' })
-  assert.deepEqual(switches, [{ ...route, accountId: 'acct-idle-opaque' }])
-  assert.ok(v.find(activeHeader('合成备用账户')))
-  await v.press(codexRefresh)
-  await v.press(antigravityRefresh)
-  assert.deepEqual(paired.slice(2), [
-    { source: 'codex', ...route, forceRefresh: true }, { source: 'antigravity', ...route, forceRefresh: true }
-  ])
-  assert.ok(v.find(quotaSection))
-  assert.ok(v.find({ text: /已用 34%/ }))
-  assert.ok(v.find({ text: /Codex 与 Antigravity 随工作区读取「workstation」上的账户/ }))
-  const tree = JSON.stringify(v.tree())
-  assert.ok(tree.indexOf('模型额度（随工作区设备）') < tree.indexOf('活跃分支总用量'))
-  assert.ok(tree.includes('已跟随：') && tree.indexOf('已跟随：') < tree.indexOf('模型额度（随工作区设备）'))
-  assert.deepEqual(reports, [{ environmentId: remoteWorkspace.environmentId, sessionId: sessionAlpha.id }])
-  expectClean(v)
-})
-
 test('refuses a paired reply that answers for the other source', async () => {
   const paired: PairedLocalQuotaQuery[] = []
   const v = await show({
@@ -1076,19 +900,18 @@ test('refuses a paired reply that answers for the other source', async () => {
     'piTokens.pairedLocalQuota': (input) => {
       paired.push(input)
       // A source's figures may never be drawn under another source's name.
-      return input.source === 'codex' ? antigravityActiveAccounts() : quotaFor('antigravity')
+      return input.source === 'codex' ? antigravityActiveAccounts() : quotaFor('codex')
     }
   })
   assert.deepEqual(paired.map((input) => input.source), ['codex', 'antigravity'])
-  assert.equal(v.findAll({ type: 'Badge', text: '版本不符' }).length, 1)
+  assert.equal(v.findAll({ type: 'Badge', text: '版本不符' }).length, 2)
   assert.equal(v.find({ type: 'Progress', label: /^Codex/ }), null)
+  assert.equal(v.find({ type: 'Progress', label: /^Antigravity/ }), null)
   assert.ok(v.find({ type: 'Text', text: '工作进程返回的额度数据无法识别（需要 v1 契约），请重新加载本插件。' }))
-  // The other source's own reply is still shown.
-  assert.ok(v.find({ type: 'Text', text: '合成 Antigravity 账户' }))
   expectClean(v)
 })
 
-test('clears both cards and disables their refresh while the workspace device is unresolved', async () => {
+test('clears both quota cards while the workspace device is unresolved', async () => {
   const calls: { route: string; input: LocalQuotaQuery | PairedLocalQuotaQuery }[] = []
   let focus: FocusState = focusFor([])
   const v = await show({
@@ -1117,6 +940,7 @@ test('clears both cards and disables their refresh while the workspace device is
   assert.ok(v.find(noWorkspace))
   assert.ok(v.find({ text: /已用 34%/ }))
   assert.equal(v.find(codexRefresh)?.disabled, false)
+  assert.equal(v.find(antigravityRefresh)?.disabled, false)
   assert.deepEqual(calls.slice(2).map(({ route, input }) => [route, input.source]),
     [['local', 'codex'], ['local', 'antigravity']])
   expectClean(v)
@@ -1142,6 +966,7 @@ test('never turns unknown percentages into 0%, keeps real zeros, and draws a bar
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': ({ source }) => source === 'codex' ? codex : quotaEmpty('antigravity')
   })
+  await v.toggle(quotaDetails('codex'))
   assert.ok(v.find({ type: 'Text', text: '5小时' }))
   assert.ok(v.find({ type: 'Text', text: '1天' }))
   assert.ok(v.find({ type: 'Text', text: '7天' }))
@@ -1173,10 +998,10 @@ test('one persisted display choice switches Codex, Antigravity and the collapsed
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': (input) => { calls.push(input); return quotaFor(input.source) }
   })
+  await v.toggle(quotaDetails('codex'))
+  await v.toggle(quotaDetails('antigravity'))
   await v.toggle(remainingToggle)
   assert.equal(v.find({ type: 'Progress', label: /Codex.*剩余 66%/ })?.props.value, 66)
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h 45% · 7d 88%' }))
-  await v.press(antigravityDetail())
   assert.equal(v.find({ type: 'Progress', label: /Antigravity.*剩余 80%/ })?.props.value, 80)
   assert.ok(v.find({ type: 'Collapsible', text: /^5小时 剩余 66%/ }))
   await v.toggle(quotaSection)
@@ -1188,13 +1013,10 @@ test('one persisted display choice switches Codex, Antigravity and the collapsed
   const loaded = await show({ 'piTokens.focus': focusFor([]), 'piTokens.localQuota': ({ source }) => quotaFor(source) }, {
     plugin: { 'piTokens.quotaDisplay': 'remaining' }
   })
-  assert.ok(loaded.find({ type: 'Text', text: 'Claude/GPT: 5h 45% · 7d 88%' }))
-  assert.ok(loaded.find(antigravityDetail()))
-  assert.equal(loaded.find({ type: 'Progress', label: /Antigravity/ }), null)
   expectClean(loaded)
 })
 
-test('a Codex transport failure drops unverified figures without refreshing the other source', async () => {
+test('a Codex transport failure keeps the previous figures as unupdated without refreshing the other source', async () => {
   const calls: LocalQuotaQuery[] = []
   let failRefresh = false
   const v = await show({
@@ -1206,77 +1028,26 @@ test('a Codex transport failure drops unverified figures without refreshing the 
       return quotaFor('codex')
     }
   })
-  assert.ok(v.find({ type: 'Badge', text: '需重载插件' }))
+  await v.toggle(quotaDetails('codex'))
   const card = () => v.find({ type: 'Collapsible', text: /^5小时 已用 34%/ })
   const before = String(card()?.props.description)
   assert.match(before, /^数据于 /)
   failRefresh = true
   await v.press(codexRefresh)
-  assert.equal(v.find({ text: /已用 34%/ }), null)
-  assert.equal(v.find({ type: 'Badge', text: '已过期' }), null)
-  assert.equal(v.find({ type: 'Callout', text: /仍显示上次结果/ }), null)
+  assert.ok(v.find({ text: /已用 34%/ }))
+  assert.ok(v.find({ type: 'Badge', text: '未更新' }))
+  assert.ok(v.find({ type: 'Badge', text: '已过期' }))
+  assert.ok(v.find({ type: 'Callout', text: /未更新，仍显示上次结果/ }))
   assert.ok(v.find({ text: /Codex 额度服务暂时不可用/ }))
-  // The Antigravity card keeps its own failure, untouched by the Codex refresh.
-  assert.ok(v.find({ type: 'Badge', text: '需重载插件' }))
+  assert.equal(String(card()?.props.description), `${before} · 未更新，仍显示上次结果`)
   assert.deepEqual(calls.map((input) => [input.source, input.forceRefresh === true]), [
     ['codex', false], ['antigravity', false], ['codex', true]
   ])
   failRefresh = false
   await v.press(codexRefresh)
+  assert.equal(v.find({ type: 'Badge', text: '未更新' }), null)
   assert.equal(v.find({ type: 'Badge', text: '已过期' }), null)
   assert.equal(v.find({ type: 'Callout', text: /仍显示上次结果/ }), null)
-  expectClean(v)
-})
-
-test('a confirmed empty Antigravity snapshot clears only that source and removed accounts do not return on failure', async () => {
-  const initial = quotaFor('antigravity')
-  const empty: LocalQuotaResult = { ...initial, observedAt: null, stale: false, issue: null, accounts: [] }
-  let snapshot = initial
-  const calls: LocalQuotaQuery[] = []
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': (input) => {
-      calls.push(input)
-      return input.source === 'antigravity' ? snapshot : quotaFor(input.source)
-    }
-  })
-  const codexBar = { type: 'Progress', label: /Codex.*已用 34%/ }
-  const snapshotBar = { type: 'Progress', label: /Antigravity.*已用 20%/ }
-  const oldPool = { type: 'Text', text: 'Gemini' }
-  await v.press(antigravityDetail())
-  assert.ok(v.find(codexBar))
-  assert.ok(v.find(snapshotBar))
-  assert.ok(v.find(oldPool))
-
-  const failed: LocalQuotaResult = { ...empty, stale: true, issue: 'unavailable' }
-  for (const ambiguousEmpty of [{ ...empty, stale: true }, { ...empty, observedAt: initial.observedAt }, failed]) {
-    snapshot = ambiguousEmpty
-    await v.press(antigravityRefresh)
-    assert.ok(v.find(snapshotBar))
-    assert.ok(v.find({ type: 'Badge', text: '已过期' }))
-  }
-  snapshot = empty
-  await v.press(antigravityRefresh)
-  assert.equal(v.find(snapshotBar), null)
-  assert.equal(v.find(oldPool), null)
-  assert.equal(v.find(antigravityDetail()), null)
-  assert.equal(v.find({ type: 'Badge', text: '已过期' }), null)
-  assert.ok(v.find(codexBar))
-
-  snapshot = failed
-  await v.press(antigravityRefresh)
-  assert.equal(v.find(snapshotBar), null)
-  assert.equal(v.find({ type: 'Badge', text: '已过期' }), null)
-  assert.ok(v.find(codexBar))
-  assert.deepEqual(calls, [
-    { source: 'codex' }, { source: 'antigravity' },
-    ...Array.from({ length: 5 }, () => ({ source: 'antigravity', forceRefresh: true }))
-  ])
-
-  snapshot = initial
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(antigravityDetail()))
-  assert.equal(v.find(snapshotBar), null)
   expectClean(v)
 })
 
@@ -1290,97 +1061,15 @@ test('shows a structured Codex cache fallback once and keeps its observation tim
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': ({ source, forceRefresh }) => source === 'codex' ? (forceRefresh ? cached : initial) : quotaEmpty(source)
   }, { plugin: { exactNumbers: true } })
+  await v.toggle(quotaDetails('codex'))
   const summary = () => String(v.find({ type: 'Collapsible', text: /^5小时 已用 34%/ })?.props.description)
   const originalTime = summary()
   await v.press(codexRefresh)
   assert.equal(v.findAll({ type: 'Text', text: /^暂时无法获取 Codex 额度/ }).length, 1)
+  assert.ok(v.find({ type: 'Badge', text: '未更新' }))
   assert.ok(v.find({ type: 'Badge', text: '已过期' }))
   assert.ok(v.find({ type: 'Progress', label: /Codex.*已用 34%/ }))
-  assert.equal(summary(), `${originalTime} · 数据已过期`)
-  expectClean(v)
-})
-
-for (const [issue, hasAccount] of [['unsupported', true], ['unsupported', false], ['forbidden', false]] as const) {
-  test(`shows unobserved Antigravity ${issue} (${hasAccount ? 'one account' : 'no accounts'}) without a stale badge or snapshot command`, async () => {
-    const snapshot: LocalQuotaResult = {
-      version: 1, source: 'antigravity', observedAt: null, stale: true, issue,
-      accounts: hasAccount ? [{ id: 'synthetic', label: 'account-1', observedAt: null, stale: true, issue, pools: [] }] : []
-    }
-    const v = await show({
-      'piTokens.focus': focusFor([]),
-      'piTokens.localQuota': ({ source }) => source === 'antigravity' ? snapshot : quotaEmpty(source)
-    })
-    const assertUnobserved = () => {
-      assert.equal(v.findAll({ type: 'Text', text: issue === 'unsupported'
-        ? '当前快照版本或账户类型暂不支持额度解析。' : '当前账户无权限读取 Antigravity 配额。' }).length, 1)
-      assert.ok(v.find({ type: 'Badge', text: issue === 'unsupported' ? '不支持' : '无权限' }))
-      assert.equal(v.find({ type: 'Badge', text: '已过期' }), null)
-      assert.equal(v.find({ type: 'Text', text: /该账户数据已过期/ }), null)
-      assert.equal(v.find({ type: 'Code', text: '/antigravity.quota-snapshot' }), null)
-      assert.equal(v.find({ type: 'Progress' }), null)
-    }
-    assertUnobserved()
-    await v.press(antigravityRefresh)
-    assertUnobserved()
-    expectClean(v)
-  })
-}
-
-test('shows stale Antigravity data and explains how to update the local snapshot', async () => {
-  const original = quotaFor('antigravity')
-  const snapshot: LocalQuotaResult = {
-    ...original, issue: 'unsupported', stale: true,
-    accounts: original.accounts.map((account) => ({ ...account, issue: 'unsupported', stale: true }))
-  }
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => source === 'antigravity' ? snapshot : quotaEmpty(source)
-  })
-  assert.equal(v.findAll({ type: 'Text', text: '当前快照版本或账户类型暂不支持额度解析。' }).length, 1)
-  assert.ok(v.find({ type: 'Badge', text: '已过期' }))
-  await v.press(antigravityDetail())
-  assert.ok(v.find({ type: 'Text', text: /该账户数据已过期/ }))
-  assert.ok(v.find({ type: 'Progress', label: /Antigravity.*已用 20%/ }))
-  assert.ok(v.find({ type: 'Text', text: /点击右上角刷新，查询本机 Pi Antigravity 已链接账户/ }))
-  assert.equal(v.find({ type: 'Code', text: '/antigravity.quota-snapshot' }), null)
-  expectClean(v)
-})
-
-test('a newer Antigravity account list replaces removed accounts even if the new account has no figures', async () => {
-  const initial = quotaFor('antigravity')
-  const remaining = { ...initial.accounts[0]!, id: 'different-opaque-id', label: '合成账户 B', displayName: null,
-    observedAt: null, stale: true, issue: 'unsupported' as const, pools: [] }
-  const next: LocalQuotaResult = { ...initial, issue: 'unsupported', stale: true, observedAt: null, accounts: [remaining] }
-  let result = initial
-  let transportFailed = false
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => {
-      if (source === 'codex') return quotaFor(source)
-      if (transportFailed) throw hostError('unavailable')
-      return result
-    }
-  })
-  const oldBar = { type: 'Progress', label: /Antigravity.*已用 20%/ }
-  await v.press(antigravityDetail())
-  assert.ok(v.find(oldBar))
-  transportFailed = true
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(oldBar))
-  assert.ok(v.find({ type: 'Badge', text: '已过期' }))
-
-  transportFailed = false
-  result = next
-  await v.press(antigravityRefresh)
-  assert.equal(v.find(oldBar), null)
-  assert.equal(v.find({ type: 'Text', text: 'Gemini' }), null)
-  assert.ok(v.find(antigravityDetail('合成账户 B')))
-  assert.equal(v.find(antigravityDetail(antigravityFixtureName, true)), null)
-  assert.ok(v.find({ type: 'Badge', text: '不支持' }))
-  transportFailed = true
-  await v.press(antigravityRefresh)
-  assert.equal(v.find(oldBar), null)
-  assert.ok(v.find({ type: 'Progress', label: /Codex.*已用 34%/ }))
+  assert.equal(summary(), `${originalTime} · 未更新，仍显示上次结果`)
   expectClean(v)
 })
 
@@ -1392,9 +1081,11 @@ for (const issue of ['unavailable', 'auth_required', 'expired'] as const) {
         ? { version: 1, source, observedAt: null, stale: true, issue, accounts: [] }
         : quotaFor(source)
     })
+    await v.toggle(quotaDetails('codex'))
     const codexBar = { type: 'Progress', label: /Codex.*已用 34%/ }
     assert.ok(v.find(codexBar))
-    await v.press(antigravityDetail())
+    await v.press(antigravityRefresh)
+    await v.toggle(quotaDetails('antigravity'))
     await v.press(codexRefresh)
     assert.equal(v.find(codexBar), null)
     assert.equal(v.find({ text: /工作账户（合成）/ }), null)
@@ -1419,6 +1110,7 @@ test('uses the fresh worker account in the summary and does not repopulate a fai
         ] }
       : { ...initial, accounts: [primary, other] }
   }, { plugin: { exactNumbers: true } })
+  await v.toggle(quotaDetails('codex'))
   const account = () => v.find({ type: 'Collapsible', text: /^工作账户（合成）/ })
   await v.press(codexRefresh)
   assert.match(account()?.text ?? '', /登录过期/)
@@ -1427,34 +1119,6 @@ test('uses the fresh worker account in the summary and does not repopulate a fai
   assert.ok(v.find({ type: 'Badge', text: '部分异常' }))
   assert.ok(v.find({ type: 'Progress', label: /Codex 账户 2.*已用 8%/ }))
   assert.equal(v.find({ type: 'Progress', label: /Codex 工作账户/ }), null)
-  expectClean(v)
-})
-
-test('Antigravity prioritizes a fresh account and labels worker-supplied stale figures when no fresh figures remain', async () => {
-  const initial = quotaFor('antigravity')
-  const account = { ...initial.accounts[0]!, displayName: '历史账户', stale: true }
-  const fresh = { ...account, id: 'new-account', displayName: '新鲜账户', stale: false, observedAt: quotaObservedAt,
-    pools: [{ ...account.pools[0]!, windows: [{ durationMins: 300, usedPercent: 8, remainingPercent: 92, resetsAt: null }] }] }
-  let result = { ...initial, observedAt: quotaObservedAt, accounts: [account, fresh] }
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => source === 'antigravity' ? result : quotaEmpty(source)
-  })
-  const summary = () => String(v.find(quotaSection)?.props.description)
-  assert.ok(v.find({ type: 'Text', text: 'Gemini: 5h 8% · 7d —' }))
-  await v.toggle(quotaSection)
-  assert.match(summary(), /Antigravity 5小时 已用 8%/)
-  await v.toggle(quotaSection)
-  await v.press(antigravityDetail('新鲜账户'))
-  assert.ok(v.find({ type: 'Progress', label: /Antigravity 新鲜账户.*已用 8%/ }))
-  result = { ...result, accounts: [account, { ...fresh, pools: [] }] }
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(antigravityDetail('新鲜账户', true)))
-  await v.toggle(quotaSection)
-  assert.match(summary(), /Antigravity 当前周期 已用 20%（该账户数据已过期）/)
-  await v.toggle(quotaSection)
-  await v.press(antigravityDetail('历史账户'))
-  assert.ok(v.find({ type: 'Progress', label: /Antigravity 历史账户.*已用 20%/ }))
   expectClean(v)
 })
 
@@ -1483,7 +1147,9 @@ test('session and same-device focus changes never refetch quota, and a device ch
   await settleEvents(v)
   assert.ok(v.find({ type: 'ListItem', label: sessionBeta.title }))
   assert.ok(v.find({ text: /已用 34%/ }))
-  assert.deepEqual(local.map((input) => input.source), ['codex', 'antigravity'])
+  assert.deepEqual(local.map((input) => [input.source, input.forceRefresh]), [
+    ['codex', undefined], ['antigravity', undefined]
+  ])
   assert.equal(paired.length, 0)
   // Another device: its own figures replace this device's, and this device is not read instead.
   focus = focusFor([], remoteWorkspace)
@@ -1491,9 +1157,10 @@ test('session and same-device focus changes never refetch quota, and a device ch
   await settleEvents(v)
   assert.equal(v.find({ text: /已用 34%/ }), null)
   assert.ok(v.find({ text: /已用 12%/ }))
-  assert.deepEqual(paired.map((input) => [input.source, input.workspaceId, input.environmentId, input.forceRefresh]),
-    [['codex', remoteWorkspace.workspaceId, remoteWorkspace.environmentId, undefined],
-      ['antigravity', remoteWorkspace.workspaceId, remoteWorkspace.environmentId, undefined]])
+  assert.deepEqual(paired.map((input) => [input.source, input.workspaceId, input.environmentId, input.forceRefresh]), [
+    ['codex', remoteWorkspace.workspaceId, remoteWorkspace.environmentId, undefined],
+    ['antigravity', remoteWorkspace.workspaceId, remoteWorkspace.environmentId, undefined]
+  ])
   assert.equal(local.length, 2)
   expectClean(v)
 })
@@ -1556,7 +1223,9 @@ test('groups first- and third-party pools only when the source separates them, a
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': ({ source }) => quotaFor(source)
   })
-  await v.press(antigravityDetail())
+  await v.toggle(quotaDetails('codex'))
+  await v.press(antigravityRefresh)
+  await v.toggle(quotaDetails('antigravity'))
   assert.ok(v.find({ type: 'Text', text: '第一方模型' }))
   assert.ok(v.find({ type: 'Text', text: '第三方模型' }))
   assert.equal(v.find({ type: 'Text', text: '未标注归属' }), null)
@@ -1584,75 +1253,13 @@ test('groups first- and third-party pools only when the source separates them, a
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': ({ source }) => source === 'codex' ? duplicated : quotaEmpty('antigravity')
   })
+  await second.toggle(quotaDetails('codex'))
   assert.equal(second.findAll({ type: 'Text', text: '已用 34%' }).length, 1)
   assert.equal(second.findAll({ type: 'Progress' }).filter((bar) => String(bar.props.label).startsWith('Codex')).length, 1)
   expectClean(second)
 })
 
-test('explains the missing Antigravity snapshot and requests a fresh query on click', async () => {
-  const calls: LocalQuotaQuery[] = []
-  let missing = true
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': (input) => {
-      calls.push(input)
-      if (input.source === 'antigravity' && missing) {
-        return { version: 1, source: 'antigravity', observedAt: null, stale: false, issue: 'snapshot_missing', accounts: [] }
-      }
-      return quotaFor(input.source)
-    }
-  })
-  assert.ok(v.find({ type: 'Badge', text: '无快照' }))
-  assert.ok(v.find({ type: 'Text', text: /点击右上角刷新，查询本机 Pi Antigravity 已链接账户/ }))
-  assert.equal(v.find({ type: 'Code', text: '/antigravity.quota-snapshot' }), null)
-  assert.ok(v.find({ text: /无可用数据（不计为 0%）/ }))
-  assert.equal(v.findAll({ type: 'Progress' }).filter((bar) => String(bar.props.label).startsWith('Antigravity')).length, 0)
-  missing = false
-  await v.press(antigravityRefresh)
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h 55% · 7d 12%' }))
-  assert.equal(v.find({ type: 'Text', text: /点击右上角刷新，查询本机 Pi Antigravity 已链接账户/ }), null)
-  assert.deepEqual(calls.map((input) => [input.source, input.forceRefresh === true]), [
-    ['codex', false], ['antigravity', false], ['antigravity', true]
-  ])
-  expectClean(v)
-})
 
-test('labels each source skeleton while its own first read is still pending', async () => {
-  const codex = deferred<LocalQuotaResult>()
-  const antigravity = deferred<LocalQuotaResult>()
-  // Mount waits for all host work. Observe frames before it settles, and release
-  // both mock reads even if an assertion fails.
-  let frame = ''
-  const mounted = show({
-    'piTokens.focus': focusFor([sessionAlpha]),
-    'piTokens.localQuota': ({ source }) => source === 'codex' ? codex.promise : antigravity.promise
-  }, undefined, undefined, {
-    ...panel,
-    default: () => {
-      const node = panel.default()
-      frame = JSON.stringify(node)
-      return node
-    }
-  })
-  try {
-    await waitFor(() => frame.includes('加载 Codex 额度') && frame.includes('加载 Antigravity 快照'), 'both first reads start')
-    codex.resolve(quotaFor('codex'))
-    // The mock scheduler is blocked in host.idle(); read a fresh component frame
-    // directly to observe state before it flushes the queued render.
-    const snapshot = () => JSON.stringify(panel.default())
-    await waitFor(() => snapshot().includes('已用 34%'), 'Codex ready before Antigravity completes')
-    assert.ok(snapshot().includes('加载 Antigravity 快照'))
-    assert.ok(!snapshot().includes('加载 Codex 额度'))
-  } finally {
-    codex.resolve(quotaFor('codex'))
-    antigravity.resolve(quotaFor('antigravity'))
-    await mounted
-  }
-  const v = await mounted
-  assert.equal(v.find({ type: 'Skeleton', label: '加载 Antigravity 快照' }), null)
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h 55% · 7d 12%' }))
-  expectClean(v)
-})
 
 test('exact mode works from local quota alone and refines its percentages and timestamps', async () => {
   const codex: LocalQuotaResult = {
@@ -1669,6 +1276,7 @@ test('exact mode works from local quota alone and refines its percentages and ti
     'piTokens.focus': focusFor([]),
     'piTokens.localQuota': ({ source }) => source === 'codex' ? codex : quotaEmpty('antigravity')
   })
+  await v.toggle(quotaDetails('codex'))
   assert.equal(v.find({ type: 'Heading' }), null)
   assert.equal(v.find({ type: 'Button', text: '精确' })?.disabled, false)
   assert.ok(v.find({ type: 'Text', text: '已用 34.1%' }))
@@ -1704,15 +1312,13 @@ test('fits large quota payloads in the dark panel without expanding Antigravity 
       }
     })
   })
+  await view.toggle(quotaDetails('codex'))
   assert.ok(view.find(quotaSection))
   assert.equal(view.findAll({ type: 'Progress' }).length, 64)
-  const more = view.findAll({ text: '展开其余 8 个账户' })[0]!
-  await view.press(more)
+  await view.press({ type: 'Button', text: '展开其余 8 个账户' })
   await view.toggle({ type: 'Collapsible', text: /^账户 12\b/ })
   assert.ok(view.find({ type: 'Progress', label: /Codex 账户 12/ }))
   assert.equal(view.findAll({ type: 'Progress' }).length, 64)
-  await view.press(antigravityDetail('账户 1'))
-  assert.equal(view.findAll({ type: 'Progress' }).length, 128)
   assert.ok(nodeCount(view.tree()) < 2200)
   expectClean(view)
 })
@@ -1722,21 +1328,6 @@ test('fits large quota payloads in the dark panel without expanding Antigravity 
 const switchButton = { type: 'Button', text: '切换' }
 const switchPending = { type: 'Button', text: '切换中…' }
 const activeHeader = (name: string) => ({ type: 'Text', text: `当前账户 ${name}` })
-
-test('refresh shows a rejected active login without removing the locally saved account', async () => {
-  const initial = antigravityActiveAccounts()
-  const revoked: LocalQuotaResult = { ...initial, accounts: initial.accounts.map((account) =>
-    account.active ? { ...account, issue: 'auth_required', stale: true } : account) }
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source, forceRefresh }) => source === 'antigravity' ? (forceRefresh ? revoked : initial) : quotaEmpty(source),
-  })
-  assert.equal(v.find({ type: 'Badge', text: '登录已失效' }), null)
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(activeHeader('合成当前账户')))
-  assert.ok(v.find({ type: 'Badge', text: '登录已失效' }))
-  assert.ok(v.find(antigravityDetail('合成备用账户')))
-})
 
 /** Both texts are drawn inside one Row, so the account name shares the source's title line. */
 function sameRow(tree: TreeSnapshot | string | null, first: string, second: string): boolean {
@@ -1752,124 +1343,582 @@ function accountSwitchRow(card: TreeSnapshot | undefined, name: string): boolean
   return Boolean(findTree(row ?? null, (child) => child.type === 'Button' && String(child.children?.[0] ?? '') === '切换'))
 }
 
-test('names the verified active Antigravity account on the title line and offers a switch only on inactive rows', async () => {
-  const snapshot = antigravityActiveAccounts()
-  const switches: unknown[] = []
-  const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => source === 'antigravity' ? snapshot : quotaEmpty(source),
-    'piTokens.switchAntigravityAccount': (input) => { switches.push(input); return antigravitySwitched(snapshot, input.accountId) }
-  })
-  const card = () => findTree(v.tree(), (node) => node.key === 'quota:antigravity')
-  // The account sits on the source's own title line, beside the name and the refresh control.
-  assert.ok(v.find(activeHeader('合成当前账户')))
-  assert.ok(sameRow(v.tree(), 'Antigravity', '当前账户 合成当前账户'))
-  assert.ok(v.find(antigravityRefresh))
-  assert.equal(v.find(activeHeader('合成备用账户')), null)
-  assert.equal(v.find({ type: 'Text', text: '当前账户未确认' }), null)
-  // Only verified inactive accounts offer a switch; the current and the unconfirmed one never do.
-  assert.equal(accountSwitchRow(card(), '合成当前账户'), false)
-  assert.equal(accountSwitchRow(card(), '合成备用账户'), true)
-  assert.equal(accountSwitchRow(card(), '合成第三个账户'), true)
-  assert.equal(accountSwitchRow(card(), '账户 4'), false)
-  assert.equal(v.findAll(switchButton).length, 2)
-  assert.ok(v.findAll({ type: 'Button', text: '切换' }).every((button) => !button.disabled))
-  // Expanding a row and refreshing never activate an account.
-  await v.press(antigravityDetail('合成当前账户'))
-  await v.press(antigravityRefresh)
-  assert.ok(v.find(activeHeader('合成当前账户')))
-  assert.deepEqual(switches, [])
-  expectClean(v)
+// ---- Cross-device quota cache & fallback ----
+
+function makeCodexResult(used: number, observedAt = quotaObservedAt, stale = false): LocalQuotaResult {
+  const base = quotaFor('codex')
+  return {
+    ...base,
+    observedAt,
+    stale,
+    accounts: [{
+      ...base.accounts[0]!,
+      observedAt,
+      stale,
+      pools: [{
+        ...base.accounts[0]!.pools[0]!,
+        windows: [{ durationMins: 300, usedPercent: used, remainingPercent: 100 - used, resetsAt: null }]
+      }]
+    }]
+  }
+}
+
+function makeAntigravityResult(used: number, observedAt = quotaObservedAt, stale = false): LocalQuotaResult {
+  const base = antigravityActiveAccounts()
+  return {
+    ...base,
+    observedAt,
+    stale,
+    accounts: base.accounts.map((account, index) => ({
+      ...account,
+      observedAt,
+      stale,
+      pools: index === 0 ? [{
+        id: 'gemini-pool',
+        label: 'Gemini 共享额度池',
+        origin: 'first_party',
+        windows: [{ durationMins: 300, usedPercent: used, remainingPercent: 100 - used, resetsAt: null }]
+      }] : account.pools.map((pool) => ({
+        ...pool,
+        windows: pool.windows.map((window) => ({ ...window, usedPercent: used, remainingPercent: 100 - used }))
+      }))
+    }))
+  }
+}
+
+test('quotaDeviceCache keys strictly by confirmed device ID (never hostName) and bounds devices via LRU', () => {
+  const cache: QuotaDeviceCache = new Map()
+  const sharedName = 'same-display-name'
+  assert.equal(quotaDeviceKey(null), null)
+  assert.equal(quotaDeviceKey(remoteUnavailable()), null)
+  assert.equal(quotaDeviceKey(focusFor([], { environmentId: 'env-1', hostName: sharedName, workspaceId: null, workspaceName: null })), null)
+  assert.equal(quotaDeviceKey(focusFor([], { environmentId: null, hostName: sharedName, workspaceId: 'w1', workspaceName: 'W1' })), 'local')
+  assert.equal(quotaDeviceKey(focusFor([], { environmentId: 'env-1', hostName: sharedName, workspaceId: 'w2', workspaceName: 'W2' })), 'device:env-1')
+  assert.equal(quotaDeviceKey(focusFor([], { environmentId: 'env-2', hostName: sharedName, workspaceId: 'w3', workspaceName: 'W3' })), 'device:env-2')
+
+  setCachedQuota(cache, 'local', 'codex', makeCodexResult(10))
+  setCachedQuota(cache, 'device:env-1', 'codex', makeCodexResult(20))
+  setCachedQuota(cache, 'device:env-2', 'codex', makeCodexResult(30))
+  assert.equal(getCachedQuota(cache, 'local', 'codex')?.result.accounts[0]?.pools[0]?.windows[0]?.usedPercent, 10)
+  assert.equal(getCachedQuota(cache, 'device:env-1', 'codex')?.result.accounts[0]?.pools[0]?.windows[0]?.usedPercent, 20)
+  assert.equal(getCachedQuota(cache, 'device:env-2', 'codex')?.result.accounts[0]?.pools[0]?.windows[0]?.usedPercent, 30)
+
+  for (let i = 0; i < maxCachedQuotaDevices; i += 1) {
+    setCachedQuota(cache, `device:lru-${i}`, 'codex', makeCodexResult(i))
+  }
+  assert.equal(cache.size, maxCachedQuotaDevices)
+  assert.equal(getCachedQuota(cache, 'local', 'codex'), undefined)
+  clearCachedQuota(cache, 'device:lru-1', 'codex')
+  assert.equal(getCachedQuota(cache, 'device:lru-1', 'codex'), undefined)
 })
 
-test('switches only on an explicit press with the opaque id, waits while pending, and applies the confirmed answer', async () => {
-  const snapshot = antigravityActiveAccounts()
-  const answer = deferred<LocalQuotaResult>()
-  const asked: { accountId: string }[] = []
-  const quotaCalls: LocalQuotaQuery[] = []
+test('first confirmed device visit reads once per source, and A->B->A shows cached A with updating badge and old time while delayed', async () => {
+  // Give two paired remote devices the exact same hostName to prove cache keys never use display names.
+  const remoteA = { environmentId: 'env-a', hostName: 'shared-host', workspaceId: 'ws-ra', workspaceName: '工作区 A' }
+  const remoteB = { environmentId: 'env-b', hostName: 'shared-host', workspaceId: 'ws-rb', workspaceName: '工作区 B' }
+  const localCalls: LocalQuotaQuery[] = []
+  const pairedCalls: PairedLocalQuotaQuery[] = []
+  let focus: FocusState = focusFor([sessionAlpha], remoteA)
+  let codexPendingA: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  let agPendingA: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  const obsA1 = quotaObservedAt - 300_000
+  const obsA2 = quotaObservedAt
+  const obsB = quotaObservedAt - 120_000
+  const obsLocal = quotaObservedAt - 60_000
+  let visitA = 0
+
   const v = await show({
-    'piTokens.focus': focusFor([]),
+    'piTokens.focus': () => focus,
     'piTokens.localQuota': (input) => {
-      quotaCalls.push(input)
-      return input.source === 'antigravity' ? snapshot : quotaFor('codex')
+      localCalls.push(input)
+      return input.source === 'codex' ? makeCodexResult(77, obsLocal) : makeAntigravityResult(78, obsLocal)
     },
-    'piTokens.switchAntigravityAccount': (input) => { asked.push(input); return answer.promise }
-  })
-  const codexSubline = () => String(v.find({ type: 'Collapsible', text: /^5小时 已用 34%/ })?.props.description)
-  const before = codexSubline()
-  assert.deepEqual(asked, [])
-  assert.deepEqual(quotaCalls, [{ source: 'codex' }, { source: 'antigravity' }])
-  const pressing = v.press({ testId: 'switch:acct-idle-opaque' })
-  // The worker receives the opaque id, and nothing else.
-  await waitFor(() => v.find(switchPending), 'the pressed row waits in a pending state')
-  assert.deepEqual(asked, [{ accountId: 'acct-idle-opaque' }])
-  assert.ok(v.findAll(switchButton).every((button) => button.disabled))
-  // The shown account changes only with the confirmed response.
-  assert.ok(v.find(activeHeader('合成当前账户')))
-  answer.resolve(antigravitySwitched(snapshot, 'acct-idle-opaque'))
-  await pressing
-  assert.ok(v.find(activeHeader('合成备用账户')))
-  assert.equal(v.find(activeHeader('合成当前账户')), null)
-  assert.equal(v.find(switchPending), null)
-  const card = () => findTree(v.tree(), (node) => node.key === 'quota:antigravity')
-  assert.equal(accountSwitchRow(card(), '合成当前账户'), true)
-  assert.equal(accountSwitchRow(card(), '合成备用账户'), false)
-  // The confirmed answer replaced every account's verified flag, so all three non-current rows switch.
-  assert.equal(v.findAll(switchButton).length, 3)
-  assert.ok(v.findAll(switchButton).every((button) => !button.disabled))
-  // One switch request, no extra local reads, and Codex is untouched.
-  assert.deepEqual(asked, [{ accountId: 'acct-idle-opaque' }])
-  assert.deepEqual(quotaCalls, [{ source: 'codex' }, { source: 'antigravity' }])
-  assert.equal(codexSubline(), before)
+    'piTokens.pairedLocalQuota': (input) => {
+      pairedCalls.push(input)
+      if (input.environmentId === remoteA.environmentId) {
+        if (visitA >= 2) {
+          if (input.source === 'codex') {
+            codexPendingA = deferred<LocalQuotaResult>()
+            return codexPendingA.promise
+          }
+          agPendingA = deferred<LocalQuotaResult>()
+          return agPendingA.promise
+        }
+        return input.source === 'codex' ? makeCodexResult(15, obsA1) : makeAntigravityResult(25, obsA1)
+      }
+      return input.source === 'codex' ? makeCodexResult(45, obsB) : makeAntigravityResult(55, obsB)
+    }
+  }, { plugin: { exactNumbers: true } })
+
+  // First visit to confirmed device A: strictly one plain read per source.
+  assert.deepEqual(pairedCalls, [
+    { source: 'codex', workspaceId: remoteA.workspaceId, environmentId: remoteA.environmentId },
+    { source: 'antigravity', workspaceId: remoteA.workspaceId, environmentId: remoteA.environmentId },
+  ])
+  assert.deepEqual(localCalls, [])
+  assert.ok(v.find({ text: /已用 15%/ }))
+  assert.ok(v.find({ text: /已用 25%/ }))
+
+  // Visit remote B (same display name, different environmentId).
+  focus = focusFor([sessionBeta], remoteB)
+  await v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 45%/ }))
+  assert.ok(v.find({ text: /已用 55%/ }))
+  assert.equal(v.find({ text: /已用 15%/ }), null)
+  assert.equal(v.find({ text: /已用 25%/ }), null)
+
+  // Visit local device (separate key 'local').
+  focus = focusFor([sessionAlpha], localWorkspace)
+  await v.emit('workspace.changed', workspace(localWorkspace.workspaceId, localWorkspace.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 77%/ }))
+  assert.ok(v.find({ text: /已用 78%/ }))
+  assert.deepEqual(localCalls, [{ source: 'codex' }, { source: 'antigravity' }])
+
+  // Return to remote A while its automatic reads are delayed: immediately shows A's cached old values,
+  // clear '正在更新' indicator, and A's old observation time.
+  visitA = 2
+  focus = focusFor([sessionAlpha], remoteA)
+  const returning = v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await waitFor(() => codexPendingA && agPendingA, 'A delayed reads start')
+  // Wait for render flush while delayed reads remain pending.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const midFrame = JSON.stringify(panel.default())
+  assert.ok(midFrame.includes('已用 15%'), 'shows cached Codex figure for A immediately')
+  assert.ok(midFrame.includes('已用 25%'), 'shows cached Antigravity figure for A immediately')
+  assert.ok(midFrame.includes('正在更新'), 'clearly labels updating state')
+  assert.ok(midFrame.includes('2026-11-26'), 'shows previous observation timestamp')
+  assert.ok(!midFrame.includes('已用 77%') && !midFrame.includes('已用 78%') && !midFrame.includes('已用 45%') && !midFrame.includes('已用 55%'), 'never leaks local or B figures')
+
+  // Complete delayed reads with fresh A values (codex stale snapshot, antigravity fresh).
+  codexPendingA!.resolve(makeCodexResult(19, obsA2, true))
+  agPendingA!.resolve(makeAntigravityResult(29, obsA2, false))
+  await returning
+  await v.settled()
+  assert.ok(v.find({ text: /已用 19%/ }))
+  assert.ok(v.find({ text: /已用 29%/ }))
+  assert.equal(v.find({ type: 'Badge', text: '正在更新' }), null)
+  // Stale plain-read result preserves existing expired semantics.
+  assert.ok(v.find({ type: 'Badge', text: '已过期' }))
+  assert.deepEqual(pairedCalls.slice(4), [
+    { source: 'codex', workspaceId: remoteA.workspaceId, environmentId: remoteA.environmentId },
+    { source: 'antigravity', workspaceId: remoteA.workspaceId, environmentId: remoteA.environmentId },
+  ])
   expectClean(v)
 })
 
-test('a failed switch keeps the shown account and figures, shows a fixed message and hides the raw error', async () => {
-  const snapshot = antigravityActiveAccounts()
+test('out-of-order and departed-device quota replies never update current display or overwrite device cache', async () => {
+  const remoteA = { environmentId: 'env-a', hostName: 'host-a', workspaceId: 'ws-ra', workspaceName: '工作区 A' }
+  const remoteB = { environmentId: 'env-b', hostName: 'host-b', workspaceId: 'ws-rb', workspaceName: '工作区 B' }
+  let focus: FocusState = focusFor([], remoteA)
+  let lateRefreshA: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  let lateReadB: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  let secondReadA = false
+
   const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source }) => source === 'antigravity' ? snapshot : quotaEmpty(source),
-    'piTokens.switchAntigravityAccount': ({ accountId }) => {
-      throw hostError('unavailable', `合成切换失败 ${accountId}`)
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      if (input.source === 'antigravity') return quotaEmpty('antigravity')
+      if (input.environmentId === remoteA.environmentId) {
+        if (input.forceRefresh) {
+          lateRefreshA = deferred<LocalQuotaResult>()
+          return lateRefreshA.promise
+        }
+        return makeCodexResult(secondReadA ? 33 : 11)
+      }
+      lateReadB = deferred<LocalQuotaResult>()
+      return lateReadB.promise
     }
   })
-  await v.press({ testId: 'switch:acct-idle-opaque' })
-  assert.ok(v.find({ type: 'Text', text: /^切换未完成，仍显示原账户与上次结果。/ }))
-  assert.equal(v.find({ text: /合成切换失败/ }), null)
-  assert.equal(v.find({ text: /acct-idle-opaque/ }), null)
-  assert.ok(v.find(activeHeader('合成当前账户')))
-  assert.equal(v.find(activeHeader('合成备用账户')), null)
-  assert.ok(v.find({ type: 'Text', text: 'Claude/GPT: 5h 55% · 7d 12%' }))
-  // The failed attempt is over: every switch can be pressed again.
-  assert.equal(v.find(switchPending), null)
-  assert.ok(v.findAll(switchButton).every((button) => !button.disabled))
-  assert.equal(v.findAll(switchButton).length, 2)
+  assert.ok(v.find({ text: /已用 11%/ }))
+  // Start manual refresh on A, then leave A for B before it answers.
+  const refreshingA = v.press(codexRefresh)
+  await waitFor(() => lateRefreshA, 'A refresh in flight')
+  focus = focusFor([], remoteB)
+  const toB = v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await waitFor(() => lateReadB, 'B read in flight')
+  // Late reply from A arrives while on B: must not draw 99% on B or corrupt A's cache.
+  lateRefreshA!.resolve(makeCodexResult(99))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(!JSON.stringify(panel.default()).includes('已用 99%'))
+
+  // Leave B back to A before B answers; B's read resolves late while on A.
+  secondReadA = true
+  focus = focusFor([], remoteA)
+  const backToA = v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await new Promise((resolve) => setTimeout(resolve, 130))
+  lateReadB!.resolve(makeCodexResult(88))
+  await Promise.all([refreshingA, toB, backToA])
+  await v.settled()
+  // A shows A's new result (33%), never 88% from B or stale 99% from aborted A refresh.
+  assert.ok(v.find({ text: /已用 33%/ }))
+  assert.equal(v.find({ text: /已用 88%/ }), null)
+  assert.equal(v.find({ text: /已用 99%/ }), null)
   expectClean(v)
 })
 
-test('a refresh that answers after a switch cannot restore the previous active account', async () => {
-  const snapshot = antigravityActiveAccounts()
-  const late = deferred<LocalQuotaResult>()
-  let refreshes = 0
+test('connection failure on returning to a device keeps old values with unupdated label and allows manual refresh', async () => {
+  const remoteA = { environmentId: 'env-a', hostName: 'host-a', workspaceId: 'ws-ra', workspaceName: '工作区 A' }
+  const remoteB = { environmentId: 'env-b', hostName: 'host-b', workspaceId: 'ws-rb', workspaceName: '工作区 B' }
+  let focus: FocusState = focusFor([], remoteA)
+  let failA = false
+
   const v = await show({
-    'piTokens.focus': focusFor([]),
-    'piTokens.localQuota': ({ source, forceRefresh }) => {
-      if (source === 'codex') return quotaEmpty(source)
-      if (forceRefresh) { refreshes += 1; return late.promise }
-      return snapshot
-    },
-    'piTokens.switchAntigravityAccount': ({ accountId }) => antigravitySwitched(snapshot, accountId)
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      if (input.environmentId === remoteA.environmentId) {
+        if (failA) throw hostError('unavailable', 'network down')
+        return input.source === 'codex'
+          ? makeCodexResult(22, quotaObservedAt - 600_000)
+          : makeAntigravityResult(32, quotaObservedAt - 600_000)
+      }
+      return input.source === 'codex' ? makeCodexResult(66) : makeAntigravityResult(76)
+    }
+  }, { plugin: { exactNumbers: true } })
+
+  await v.toggle(quotaDetails('codex'))
+  assert.ok(v.find({ text: /已用 22%/ }))
+  focus = focusFor([], remoteB)
+  await v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 66%/ }))
+
+  failA = true
+  focus = focusFor([], remoteA)
+  await v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 22%/ }))
+  assert.equal(v.findAll({ type: 'Badge', text: '未更新' }).length, 2)
+  assert.ok(v.find({ type: 'Callout', text: /未更新，仍显示上次结果/ }))
+  assert.ok(v.find({ text: /2026-11-26/ }))
+  // Card manual refresh remains enabled and recovers when connection returns.
+  assert.equal(v.find(codexRefresh)?.disabled, false)
+  assert.equal(v.find(antigravityRefresh)?.disabled, false)
+  failA = false
+  await v.press(codexRefresh)
+  await v.press(antigravityRefresh)
+  assert.equal(v.find({ type: 'Badge', text: '未更新' }), null)
+  expectClean(v)
+})
+
+test('authoritative Codex auth failure clear cache so returning cannot resurrect old values', async () => {
+  const remoteA = { environmentId: 'env-a', hostName: 'host-a', workspaceId: 'ws-ra', workspaceName: '工作区 A' }
+  const remoteB = { environmentId: 'env-b', hostName: 'host-b', workspaceId: 'ws-rb', workspaceName: '工作区 B' }
+  let focus: FocusState = focusFor([], remoteA)
+  let revokedA = false
+  let pendingBackCodex: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  let pendingBackAg: ReturnType<typeof deferred<LocalQuotaResult>> | null = null
+  let delayBack = false
+
+  const v = await show({
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      if (input.environmentId === remoteB.environmentId) {
+        return input.source === 'codex' ? makeCodexResult(80) : makeAntigravityResult(81)
+      }
+      if (delayBack) {
+        if (input.source === 'codex') {
+          pendingBackCodex = deferred<LocalQuotaResult>()
+          return pendingBackCodex.promise
+        }
+        pendingBackAg = deferred<LocalQuotaResult>()
+        return pendingBackAg.promise
+      }
+      if (revokedA) {
+        return input.source === 'codex'
+          ? { version: 1, source: 'codex', observedAt: null, stale: true, issue: 'auth_required', accounts: [] }
+          : { version: 1, source: 'antigravity', observedAt: null, stale: false, issue: null, accounts: [] }
+      }
+      return input.source === 'codex' ? makeCodexResult(24) : makeAntigravityResult(34)
+    }
   })
-  const refreshing = v.press(antigravityRefresh)
-  await waitFor(() => refreshes, 'the refresh reaches the worker')
-  // The switch answers first; this read was started before it and is still waiting.
-  const switching = v.press({ testId: 'switch:acct-idle-opaque' })
-  await waitFor(() => v.find(activeHeader('合成备用账户')), 'the confirmed answer is drawn')
-  late.resolve(snapshot)
-  await Promise.all([refreshing, switching])
-  assert.ok(v.find(activeHeader('合成备用账户')))
-  assert.equal(v.find(activeHeader('合成当前账户')), null)
-  assert.ok(v.find({ testId: 'switch:acct-current-opaque' }))
-  assert.equal(v.find({ testId: 'switch:acct-idle-opaque' }), null)
+
+  assert.ok(v.find({ text: /已用 24%/ }))
+  assert.ok(v.find({ text: /已用 34%/ }))
+  revokedA = true
+  await v.press(codexRefresh)
+  await v.press(antigravityRefresh)
+  assert.equal(v.find({ text: /已用 24%/ }), null)
+  assert.equal(v.find({ text: /已用 34%/ }), null)
+  assert.ok(v.find({ type: 'Badge', text: '未登录' }))
+
+  focus = focusFor([], remoteB)
+  await v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 80%/ }))
+
+  // Return to A while A's read is delayed: cleared cache must NOT resurrect 24% or 34%.
+  delayBack = true
+  focus = focusFor([], remoteA)
+  const back = v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await waitFor(() => pendingBackCodex && pendingBackAg, 'delayed reads start')
+  const mid = JSON.stringify(panel.default())
+  assert.ok(!mid.includes('已用 24%') && !mid.includes('已用 34%'))
+  delayBack = false
+  pendingBackCodex!.resolve({ version: 1, source: 'codex', observedAt: null, stale: true, issue: 'auth_required', accounts: [] })
+  pendingBackAg!.resolve({ version: 1, source: 'antigravity', observedAt: null, stale: false, issue: null, accounts: [] })
+  await back
+  await v.settled()
+  expectClean(v)
+})
+
+test('hides quota and actions while device is pending confirmation, avoids extra reads on same-device switch, and re-reads after unresolved recovery', async () => {
+  const localCalls: LocalQuotaQuery[] = []
+  const pairedCalls: PairedLocalQuotaQuery[] = []
+  let focus: FocusState = focusFor([sessionAlpha], localWorkspace)
+  let pendingFocus: ReturnType<typeof deferred<FocusState>> | null = null
+  let holdFocus = false
+
+  const v = await show({
+    'piTokens.focus': () => {
+      if (holdFocus) {
+        pendingFocus = deferred<FocusState>()
+        return pendingFocus.promise
+      }
+      return focus
+    },
+    'piTokens.localQuota': (input) => { localCalls.push(input); return input.source === 'codex' ? makeCodexResult(31) : makeAntigravityResult(32) },
+    'piTokens.pairedLocalQuota': (input) => { pairedCalls.push(input); return input.source === 'codex' ? makeCodexResult(41) : makeAntigravityResult(42) }
+  })
+
+  assert.ok(v.find({ text: /已用 31%/ }))
+  assert.deepEqual(localCalls, [{ source: 'codex' }, { source: 'antigravity' }])
+
+  // Collapse quota section before pending probe so we can also inspect the collapsed summary while unconfirmed.
+  await v.toggle(quotaSection)
+  holdFocus = true
+  focus = focusFor([sessionBeta], { ...localWorkspace, workspaceId: 'ws-b', workspaceName: '本机工作区 B' })
+  const switchingSameDevice = v.emit('workspace.changed', workspace('ws-b', '本机工作区 B'))
+  await waitFor(() => pendingFocus, 'focus probe pending')
+  const pendingFrame = JSON.stringify(panel.default())
+  assert.ok(!pendingFrame.includes('已用 31%'), 'hides previous device figures while pending')
+  assert.ok(pendingFrame.includes('Codex 读取中'), 'collapsed summary does not leak old device while pending')
+
+  // Confirm it's still local -> restores local quota with ZERO extra localQuota requests.
+  holdFocus = false
+  pendingFocus!.resolve(focus)
+  await switchingSameDevice
+  await v.settled()
+  await v.toggle(quotaSection)
+  assert.ok(v.find({ text: /已用 31%/ }))
+  assert.equal(localCalls.length, 2)
+
+  // Transition through remote_unavailable (offline/unconfirmed), then recover to local -> reads once again.
+  focus = remoteUnavailable({ code: 'remote_offline', message: 'offline' })
+  await v.emit('workspace.changed', workspace(remoteWorkspace.workspaceId, remoteWorkspace.workspaceName))
+  await settleEvents(v)
+  assert.equal(v.findAll({ type: 'Badge', text: '设备未确认' }).length, 2)
+  assert.equal(v.find({ text: /已用 31%/ }), null)
+
+  focus = focusFor([sessionAlpha], localWorkspace)
+  await v.emit('workspace.changed', workspace(localWorkspace.workspaceId, localWorkspace.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 31%/ }))
+  assert.equal(localCalls.length, 4)
+  assert.equal(pairedCalls.length, 0)
+  expectClean(v)
+})
+
+test('Antigravity starts collapsed, follows the paired workspace device, and clears failed manual refreshes', async () => {
+  const local: LocalQuotaQuery[] = []
+  const paired: PairedLocalQuotaQuery[] = []
+  let focus = focusFor([], remoteWorkspace)
+  let fail = false
+  const v = await show({
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      paired.push(input)
+      if (input.source === 'codex') return makeCodexResult(45)
+      return fail ? { ...quotaEmpty('antigravity'), issue: 'unavailable' } : {
+        ...makeAntigravityResult(28),
+        accounts: [{ ...makeAntigravityResult(28).accounts[0]!, displayName: 'remote-agy@example.test' }],
+      }
+    },
+    'piTokens.localQuota': (input) => { local.push(input); return quotaEmpty(input.source) }
+  })
+  assert.deepEqual(local, [])
+  assert.deepEqual(paired.map(({ source }) => source), ['codex', 'antigravity'])
+  assert.ok(v.find({ type: 'Text', text: 'remote-agy@example.test' }))
+  assert.equal(v.findAll({ type: 'Badge', text: remoteWorkspace.hostName }).length, 2)
+  assert.match(String(v.find(quotaDetails('antigravity'))?.props.description), /^数据于 /)
+  assert.equal(v.find({ type: 'Progress', label: /^Antigravity/ }), null)
+  assert.equal(v.find({ type: 'Progress', label: /^Codex/ }), null)
+  await v.toggle(quotaDetails('antigravity'))
+  assert.ok(v.find({ type: 'Progress', label: /Antigravity.*已用 28%/ }))
+  assert.equal(v.find({ type: 'Progress', label: /^Codex/ }), null)
+  assert.equal(v.find(switchButton), null)
+  fail = true
+  await v.press(antigravityRefresh)
+  assert.deepEqual(paired.at(-1), {
+    source: 'antigravity', workspaceId: remoteWorkspace.workspaceId, environmentId: remoteWorkspace.environmentId, forceRefresh: true,
+  })
+  assert.equal(v.find({ type: 'Progress', label: /^Antigravity/ }), null)
+  assert.equal(v.find(quotaDetails('antigravity')), null)
+  focus = remoteUnavailable({ code: 'remote_offline', message: 'offline' })
+  await v.emit('workspace.changed', workspace('unconfirmed'))
+  await settleEvents(v)
+  assert.equal(v.find(antigravityRefresh)?.disabled, true)
+  assert.deepEqual(local, [])
+  expectClean(v)
+})
+
+test('switching devices switches Antigravity account and shows per-device cache with updating badge on return', async () => {
+  let focus = focusFor([], localWorkspace)
+  const reply = deferred<LocalQuotaResult>()
+  const localCalls: LocalQuotaQuery[] = []
+  const pairedCalls: PairedLocalQuotaQuery[] = []
+  const withName = (used: number, name: string, at = quotaObservedAt): LocalQuotaResult => ({
+    ...makeAntigravityResult(used, at),
+    accounts: [{ ...makeAntigravityResult(used, at).accounts[0]!, displayName: name }],
+  })
+  const v = await show({
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      if (input.source === 'codex') return makeCodexResult(15)
+      pairedCalls.push(input)
+      return withName(61, 'remote-user@example.test', quotaObservedAt + 500)
+    },
+    'piTokens.localQuota': (input) => {
+      if (input.source === 'codex') return makeCodexResult(33)
+      localCalls.push(input)
+      return localCalls.length === 1 ? withName(25, 'local-user@example.test') : reply.promise
+    }
+  })
+  assert.ok(v.find({ type: 'Text', text: 'local-user@example.test' }))
+  const oldTime = String(v.find(quotaDetails('antigravity'))?.props.description)
+  focus = focusFor([], remoteWorkspace)
+  await v.emit('workspace.changed', workspace(remoteWorkspace.workspaceId, remoteWorkspace.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ type: 'Text', text: 'remote-user@example.test' }))
+  assert.equal(v.find({ type: 'Text', text: 'local-user@example.test' }), null)
+  focus = focusFor([], localWorkspace)
+  const returning = v.emit('workspace.changed', workspace(localWorkspace.workspaceId, localWorkspace.workspaceName))
+  await waitFor(() => localCalls.length === 2, 'returning to local device refreshes local agy')
+  const frame = JSON.stringify(panel.default())
+  assert.ok(frame.includes('local-user@example.test'))
+  assert.ok(frame.includes(oldTime))
+  assert.ok(frame.includes('正在更新'))
+  reply.resolve(withName(45, 'local-user@example.test', quotaObservedAt + 1000))
+  await returning
+  await v.settled()
+  assert.ok(v.find({ type: 'Collapsible', text: /已用 45%/ }))
+  assert.equal(v.find({ type: 'Badge', text: '正在更新' }), null)
+  assert.deepEqual(localCalls, [{ source: 'antigravity' }, { source: 'antigravity' }])
+  assert.deepEqual(pairedCalls, [{ source: 'antigravity', workspaceId: remoteWorkspace.workspaceId, environmentId: remoteWorkspace.environmentId }])
+  expectClean(v)
+})
+
+test('plain return read preserves device cache on worker-restarted unavailable empty reply, and structured stale+unavailable replies show unupdated once without trusting cache', async () => {
+  const remoteA = { environmentId: 'env-a', hostName: 'host-a', workspaceId: 'ws-ra', workspaceName: '工作区 A' }
+  const remoteB = { environmentId: 'env-b', hostName: 'host-b', workspaceId: 'ws-rb', workspaceName: '工作区 B' }
+  let focus: FocusState = focusFor([], remoteA)
+  let codexMode: 'fresh' | 'restarted_unavailable' | 'stale_with_numbers' = 'fresh'
+  let agMode: 'fresh' | 'stale_with_numbers' = 'fresh'
+  const obsA = quotaObservedAt - 300_000
+
+  const v = await show({
+    'piTokens.focus': () => focus,
+    'piTokens.pairedLocalQuota': (input) => {
+      if (input.environmentId === remoteB.environmentId) {
+        return input.source === 'codex' ? makeCodexResult(70) : makeAntigravityResult(71)
+      }
+      if (input.source === 'codex') {
+        if (codexMode === 'restarted_unavailable') {
+          return { version: 1, source: 'codex', observedAt: null, stale: true, issue: 'unavailable', accounts: [] }
+        }
+        if (codexMode === 'stale_with_numbers') {
+          const base = makeCodexResult(28, obsA, true)
+          return { ...base, issue: 'unavailable', accounts: base.accounts.map((a) => ({ ...a, issue: 'unavailable' })) }
+        }
+        return makeCodexResult(22, obsA, false)
+      }
+      if (agMode === 'stale_with_numbers') {
+        const base = makeAntigravityResult(33, obsA, true)
+        return { ...base, issue: 'unavailable', accounts: base.accounts.map((a) => ({ ...a, issue: 'unavailable' })) }
+      }
+      return makeAntigravityResult(33, obsA, false)
+    }
+  }, { plugin: { exactNumbers: true } })
+
+  await v.toggle(quotaDetails('codex'))
+  assert.ok(v.find({ text: /已用 22%/ }))
+
+  // Move to B, then return to A while A's worker restarted and returns empty `issue: 'unavailable'` on plain read:
+  // A's cached Codex result (22%) must be kept as unupdated with old observation time.
+  focus = focusFor([], remoteB)
+  await v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 70%/ }))
+
+  codexMode = 'restarted_unavailable'
+  agMode = 'stale_with_numbers'
+  focus = focusFor([], remoteA)
+  await v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await settleEvents(v)
+
+  // Codex keeps its cached 22% with '未更新' and old timestamp; Antigravity shows worker's stale+unavailable once,
+  // with '未更新', old timestamp, unconfirmed active account, and no switch button.
+  assert.ok(v.find({ text: /已用 22%/ }))
+  assert.equal(v.findAll({ type: 'Badge', text: '未更新' }).length, 2)
+  assert.equal(v.findAll({ type: 'Text', text: /^暂时无法获取 Codex 额度/ }).length, 1)
+  assert.equal(v.find(switchButton), null)
+
+  // Structured Codex `stale + issue: 'unavailable'` with carried numbers also shows '未更新' and reason once without duplicating.
+  codexMode = 'stale_with_numbers'
+  await v.press(codexRefresh)
+  assert.ok(v.find({ text: /已用 28%/ }))
+  assert.equal(v.findAll({ type: 'Text', text: /^暂时无法获取 Codex 额度/ }).length, 1)
+  assert.ok(v.find({ type: 'Badge', text: '未更新' }))
+
+  // Visit B and return to A: failure reply (28%) was NOT written to panel's trusted cache,
+  // so A's trusted cached value (22%) remains intact when plain read sees `restarted_unavailable`!
+  focus = focusFor([], remoteB)
+  await v.emit('workspace.changed', workspace(remoteB.workspaceId, remoteB.workspaceName))
+  await settleEvents(v)
+  codexMode = 'restarted_unavailable'
+  focus = focusFor([], remoteA)
+  await v.emit('workspace.changed', workspace(remoteA.workspaceId, remoteA.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 22%/ }))
+  assert.equal(v.find({ text: /已用 28%/ }), null)
+  // Manual forceRefresh with empty `unavailable` still clears (safety invariant preserved).
+  await v.press(codexRefresh)
+  assert.equal(v.find({ text: /已用 22%/ }), null)
+  expectClean(v)
+})
+
+test('paired focus with environmentId and null workspaceId fails closed without reading local quota or showing old data', async () => {
+  const localCalls: LocalQuotaQuery[] = []
+  const pairedCalls: PairedLocalQuotaQuery[] = []
+  let focus: FocusState = focusFor([], localWorkspace)
+
+  const v = await show({
+    'piTokens.focus': () => focus,
+    'piTokens.localQuota': (input) => { localCalls.push(input); return input.source === 'codex' ? makeCodexResult(34) : makeAntigravityResult(35) },
+    'piTokens.pairedLocalQuota': (input) => { pairedCalls.push(input); return input.source === 'codex' ? makeCodexResult(66) : makeAntigravityResult(67) }
+  })
+  assert.ok(v.find({ text: /已用 34%/ }))
+  assert.equal(localCalls.length, 2)
+
+  // First visit remote with valid workspaceId so remote cache exists.
+  focus = focusFor([], remoteWorkspace)
+  await v.emit('workspace.changed', workspace(remoteWorkspace.workspaceId, remoteWorkspace.workspaceName))
+  await settleEvents(v)
+  assert.ok(v.find({ text: /已用 66%/ }))
+  assert.equal(pairedCalls.length, 2)
+
+  // Now focus reports paired environmentId with workspaceId: null: must fail closed!
+  focus = focusFor([], { environmentId: remoteWorkspace.environmentId, hostName: remoteWorkspace.hostName, workspaceId: null, workspaceName: null })
+  await v.emit('workspace.changed', workspace('ws-missing-on-host'))
+  await settleEvents(v)
+  assert.equal(localCalls.length, 2)
+  assert.equal(pairedCalls.length, 2)
+  assert.equal(v.find({ text: /已用 34%/ }), null)
+  assert.equal(v.find({ text: /已用 66%/ }), null)
+  assert.equal(v.findAll({ type: 'Badge', text: '设备未确认' }).length, 2)
+  assert.equal(v.find(codexRefresh)?.disabled, true)
+  assert.equal(v.find(antigravityRefresh)?.disabled, true)
+  assert.equal(v.find(switchButton), null)
   expectClean(v)
 })

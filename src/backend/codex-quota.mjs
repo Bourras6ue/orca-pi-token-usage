@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { statSync } from 'node:fs'
+import { win32 } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { QuotaProxyConfigError, quotaProxyEnvironment, readQuotaProxyEnv } from './quota-proxy.mjs'
 
@@ -10,6 +12,13 @@ const VERSION = 1
 // A policy is only a routing preference the user picked; nothing here retries another route.
 const POLICIES = new Set(['inherit', 'enable', 'disable'])
 const PROXY_FLAG = 'features.respect_system_proxy'
+// The npm package keeps the platform binary in an optional dependency, one target triple each.
+const CODEX_PACKAGE = '@openai/codex'
+const CODEX_WINDOWS_TARGETS = [
+  { arch: 'x64', package: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' },
+  { arch: 'arm64', package: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' },
+]
+const WINDOWS_EXECUTABLE = 'codex.exe'
 // A confirmed failure of this machine's CLI login is not a per-route problem: the numbers read with
 // that session are void for every proxy policy until the CLI accepts a login again.
 const IDENTITY_ISSUES = new Set(['auth_required', 'expired'])
@@ -79,12 +88,95 @@ function cleanEnvironment(base) {
   return env
 }
 
+function fileAvailable(file) {
+  try {
+    return statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
+
+// Windows environment variables are case-insensitive, and PATH arrives under any casing.
+function environmentValue(env, name) {
+  const key = Object.keys(env).find((entry) => entry.toLowerCase() === name)
+  const value = key === undefined ? undefined : env[key]
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function windowsPathDirectories(env) {
+  return environmentValue(env, 'path').split(';')
+    .map((entry) => entry.trim().replace(/^"(.*)"$/u, '$1').trim())
+    .filter((entry) => entry && win32.isAbsolute(entry))
+}
+
+// npm puts its `codex.cmd`/`codex.ps1` shims in the global prefix, beside the `node_modules` that
+// holds the package. These are the prefixes npm uses when that prefix is not the PATH entry itself.
+function windowsNpmPrefixes(env) {
+  const prefixes = []
+  const configured = environmentValue(env, 'npm_config_prefix')
+  if (configured) prefixes.push(configured)
+  const userProfile = environmentValue(env, 'userprofile')
+  const roaming = environmentValue(env, 'appdata') || (userProfile && win32.join(userProfile, 'AppData', 'Roaming'))
+  if (roaming) prefixes.push(win32.join(roaming, 'npm'))
+  const programFiles = environmentValue(env, 'programfiles')
+  if (programFiles) prefixes.push(win32.join(programFiles, 'nodejs'))
+  return prefixes.filter((prefix) => win32.isAbsolute(prefix))
+}
+
+function windowsPackageBinaries(root, target) {
+  const tail = ['vendor', target.triple, 'bin', WINDOWS_EXECUTABLE]
+  const platform = target.package.split('/')
+  return [
+    // The layout npm creates for the optional dependency, nested under the installed package.
+    win32.join(root, 'node_modules', ...platform, ...tail),
+    // Hoisted next to `@openai/codex` when npm shares one node_modules.
+    win32.join(win32.dirname(win32.dirname(root)), ...platform, ...tail),
+    // The fallback `bin/codex.js` itself looks for.
+    win32.join(root, ...tail),
+  ]
+}
+
+// Windows cannot start the npm `codex.cmd`/`codex.ps1` shim with `shell: false`, so the default
+// entry point is resolved to the native executable the shim would run. The resolution only picks a
+// file: the child is still started without a shell, and login, proxy and RPC handling stay as they
+// are. Everywhere else the entry point is already executable and is returned untouched.
+export function resolveCodexCommand({ command = 'codex', platform = process.platform, arch = process.arch,
+  env = process.env, available = fileAvailable } = {}) {
+  if (platform !== 'win32') return command
+  // An architecture without a published package leaves both known triples to the file check; a
+  // binary of the wrong architecture would fail at start, which the read reports as unavailable.
+  const targets = CODEX_WINDOWS_TARGETS.some((target) => target.arch === arch)
+    ? CODEX_WINDOWS_TARGETS.filter((target) => target.arch === arch)
+    : CODEX_WINDOWS_TARGETS
+  const roots = [
+    ...windowsPathDirectories(env).map((directory) => ({ directory, root: win32.join(directory, 'node_modules', CODEX_PACKAGE) })),
+    ...windowsNpmPrefixes(env).map((prefix) => ({ directory: prefix, root: win32.join(prefix, 'node_modules', CODEX_PACKAGE) })),
+  ]
+  const seen = new Set()
+  const found = (file) => {
+    // Windows paths compare case-insensitively, so one candidate is checked once.
+    const key = file.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return available(file)
+  }
+  for (const { directory, root } of roots) {
+    // A native install puts `codex.exe` on PATH directly; PATH order decides against a package.
+    const direct = win32.join(directory, WINDOWS_EXECUTABLE)
+    if (found(direct)) return direct
+    for (const target of targets) {
+      for (const file of windowsPackageBinaries(root, target)) if (found(file)) return file
+    }
+  }
+  return command
+}
+
 function spawnConnection({ command, args, env, timeoutMs, signal }) {
   signal?.throwIfAborted()
-  // The `codex` entry point is usually the npm launcher, which may run the native binary as its
-  // own child. A new POSIX process group lets cancellation reach those children; nothing walks a
-  // wider process tree, and Windows has no equivalent here. Detaching also means no terminal
-  // signal reaches the CLI, so cleanup depends on close() below.
+  // On POSIX the `codex` entry point is the npm launcher, which runs the native binary as its own
+  // child. A new POSIX process group lets cancellation reach those children; nothing walks a wider
+  // process tree, and Windows has no equivalent here. Detaching also means no terminal signal
+  // reaches the CLI, so cleanup depends on close() below.
   const detached = process.platform !== 'win32'
   const child = spawn(command, args, {
     stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true, detached,
@@ -275,8 +367,13 @@ export function createCodexQuotaReader(options = {}) {
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT
   const transport = options.transport ?? spawnConnection
+  const resolveCommand = options.resolve ?? (options.transport ? ({ command }) => command : resolveCodexCommand)
   const baseArgs = options.args ?? ['app-server']
-  const launch = { command: options.command ?? 'codex', env: options.env }
+  // An injected command is started exactly as given. The default entry point is resolved on every
+  // start, so a CLI installed after the plugin loaded is still found.
+  const injectedCommand = options.command !== undefined && options.command !== null
+  const command = injectedCommand ? options.command : 'codex'
+  const baseEnv = options.env
   // Per policy: the last correct observation and the state of the latest attempt. The identity
   // fields are shared by all policies, because one CLI login serves all of them.
   const caches = new Map()
@@ -358,7 +455,7 @@ export function createCodexQuotaReader(options = {}) {
       throw error
     }
     signal?.throwIfAborted()
-    return proxy ? quotaProxyEnvironment(launch.env ?? process.env, proxy) : launch.env
+    return proxy ? quotaProxyEnvironment(baseEnv ?? process.env, proxy) : baseEnv
   }
 
   async function perform({ key, args, signal }) {
@@ -368,7 +465,8 @@ export function createCodexQuotaReader(options = {}) {
     const epoch = identity
     try {
       const env = await proxyEnvironment(signal)
-      const response = await queryRateLimits({ transport, launch: { ...launch, args, env }, timeoutMs, signal })
+      const executable = injectedCommand ? command : resolveCommand({ command, env: baseEnv })
+      const response = await queryRateLimits({ transport, launch: { command: executable, args, env }, timeoutMs, signal })
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
       const parsed = parseRateLimits(response)
       return settle({ key, attempt, seq, epoch, signal, parsed })

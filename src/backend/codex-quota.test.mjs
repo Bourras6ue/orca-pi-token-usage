@@ -3,7 +3,7 @@ import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { createCodexQuotaReader } from './codex-quota.mjs'
+import { createCodexQuotaReader, resolveCodexCommand } from './codex-quota.mjs'
 import { QUOTA_PROXY_FILE } from './quota-proxy.mjs'
 import { withFixture, withTestEnv } from './test-fixture.mjs'
 
@@ -264,6 +264,119 @@ test('launches the codex CLI with app-server defaults and a bounded timeout', as
   assert.equal(launches[0].signal, undefined)
 })
 
+// The npm package ships the native binary inside an optional dependency; these are the layouts a
+// global npm install produces on Windows, where the shims beside them need a shell to start.
+const ROAMING = 'C:\\Users\\DMCQ\\AppData\\Roaming'
+const NPM_PREFIX = `${ROAMING}\\npm`
+const CODEX_ROOT = `${NPM_PREFIX}\\node_modules\\@openai\\codex`
+const WIN_X64 = { package: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' }
+const WIN_ARM64 = { package: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' }
+const vendorTail = (target) => `${target.package.replace('/', '\\')}\\vendor\\${target.triple}\\bin\\codex.exe`
+const nestedExe = `${CODEX_ROOT}\\node_modules\\${vendorTail(WIN_X64)}`
+const hoistedExe = `${NPM_PREFIX}\\node_modules\\${vendorTail(WIN_X64)}`
+const vendoredExe = `${CODEX_ROOT}\\vendor\\${WIN_X64.triple}\\bin\\codex.exe`
+const arm64Exe = `${CODEX_ROOT}\\node_modules\\${vendorTail(WIN_ARM64)}`
+
+function resolveOnWindows({ arch = 'x64', env = {}, files = [] } = {}) {
+  const existing = new Set(files.map((file) => file.toLowerCase()))
+  const asked = []
+  const command = resolveCodexCommand({
+    platform: 'win32', arch, env,
+    available: (file) => {
+      asked.push(file)
+      return existing.has(file.toLowerCase())
+    },
+  })
+  return { command, asked }
+}
+
+test('resolves the native Windows executable instead of the npm shim', () => {
+  const { command } = resolveOnWindows({ env: { Path: `${NPM_PREFIX};C:\\Windows\\system32` }, files: [nestedExe] })
+  assert.equal(command, nestedExe)
+})
+
+test('finds the package under the npm prefix when PATH does not carry it', () => {
+  const { command } = resolveOnWindows({ env: { Path: 'C:\\Windows\\system32', APPDATA: ROAMING }, files: [nestedExe] })
+  assert.equal(command, nestedExe)
+})
+
+test('uses a hoisted or in-package platform binary when the nested one is absent', () => {
+  assert.equal(resolveOnWindows({ env: { Path: NPM_PREFIX }, files: [hoistedExe] }).command, hoistedExe)
+  assert.equal(resolveOnWindows({ env: { Path: NPM_PREFIX }, files: [vendoredExe] }).command, vendoredExe)
+})
+
+test('prefers a native codex.exe on PATH over the npm package layouts', () => {
+  const direct = 'C:\\tools\\codex\\codex.exe'
+  const { command } = resolveOnWindows({ env: { Path: `C:\\tools\\codex;${NPM_PREFIX}` }, files: [nestedExe, direct] })
+  assert.equal(command, direct)
+})
+
+test('selects the platform package that matches the architecture', () => {
+  const { command } = resolveOnWindows({ arch: 'arm64', env: { Path: NPM_PREFIX }, files: [nestedExe, arm64Exe] })
+  assert.equal(command, arm64Exe)
+})
+
+test('tries both Windows triples for an architecture without a published package', () => {
+  const { command } = resolveOnWindows({ arch: 'ia32', env: { Path: NPM_PREFIX }, files: [arm64Exe] })
+  assert.equal(command, arm64Exe)
+})
+
+test('keeps the plain command when no native executable is installed', () => {
+  const { command } = resolveOnWindows({ env: { Path: NPM_PREFIX, APPDATA: ROAMING } })
+  assert.equal(command, 'codex')
+})
+
+test('only accepts absolute PATH entries and unquotes them', () => {
+  const quoted = resolveOnWindows({ env: { Path: `"${NPM_PREFIX}"` }, files: [nestedExe] })
+  assert.equal(quoted.command, nestedExe)
+  const relative = resolveOnWindows({ env: { Path: 'npm;.\\bin' }, files: [`npm\\node_modules\\${vendorTail(WIN_X64)}`] })
+  assert.equal(relative.command, 'codex')
+  assert.deepEqual(relative.asked, [], 'a relative PATH entry is never joined into a launch path')
+})
+
+test('leaves non-Windows entry points untouched without reading the filesystem', () => {
+  for (const platform of ['darwin', 'linux']) {
+    const asked = []
+    const command = resolveCodexCommand({ platform, arch: 'arm64', env: { PATH: '/usr/bin' }, available: (file) => {
+      asked.push(file)
+      return true
+    } })
+    assert.equal(command, 'codex')
+    assert.deepEqual(asked, [])
+  }
+})
+
+test('resolves the default entry point on every start before the CLI is launched', async () => {
+  const resolved = []
+  const executable = 'C:\\npm\\node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+  const { reader, launches } = readerOf(() => response(), {
+    resolve: ({ command, env }) => {
+      resolved.push({ command, env })
+      return executable
+    },
+  })
+  await reader()
+  await reader({ forceRefresh: true })
+  assert.equal(resolved.length, 2, 'a CLI installed after the plugin loaded is still found')
+  assert.deepEqual(resolved[0], { command: 'codex', env: undefined })
+  assert.equal(launches[0].command, executable)
+  assert.deepEqual(launches[0].args, ['app-server'])
+})
+
+test('never resolves a command the caller injected', async () => {
+  let resolutions = 0
+  const { reader, launches } = readerOf(() => response(), {
+    command: process.execPath,
+    resolve: () => {
+      resolutions++
+      return 'ignored'
+    },
+  })
+  await reader()
+  assert.equal(resolutions, 0)
+  assert.equal(launches[0].command, process.execPath)
+})
+
 test('leaves CLI routing untouched unless a system proxy policy is chosen', async () => {
   for (const [requested, args] of [
     [undefined, ['app-server']],
@@ -500,8 +613,12 @@ test('rejects with the caller abort reason and stops the process', async () => {
     const controller = new AbortController()
     const reader = createCodexQuotaReader({ ...launch, timeoutMs: 10_000 })
     const pending = reader({ signal: controller.signal })
-    setTimeout(() => controller.abort(new Error('cancelled by caller')), 100)
-    await assert.rejects(pending, /cancelled by caller/u)
+    const rejected = assert.rejects(pending, /cancelled by caller/u)
+    // Cancel only once the mock CLI is running: starting a process takes longer than a fixed
+    // delay on Windows, and a kill before it writes its pid would test nothing.
+    await waitForPid(launch.pidFile)
+    controller.abort(new Error('cancelled by caller'))
+    await rejected
     await assertStopped(launch.pidFile)
   })
 })

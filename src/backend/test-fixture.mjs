@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -75,6 +75,15 @@ export async function withOrcaChatRecords(dir, records, use) {
 /** One file inside an existing fixture directory, for a mock that reads its mode per call. */
 export async function writeFixtureFile(dir, name, content) {
   return writeFile(join(dir, name), content)
+}
+
+export async function waitForFixtureFile(dir, name, timeoutMs = 2000) {
+  const file = join(dir, name)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try { return await readFile(file, 'utf8') } catch { await new Promise((resolve) => setTimeout(resolve, 10)) }
+  }
+  throw new Error(`timed out waiting for ${file}`)
 }
 
 export async function withMockOrca(script, use) {
